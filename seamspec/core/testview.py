@@ -44,6 +44,7 @@ _JS_IMPORT = re.compile(r"""(?:from\s+|require\s*\(\s*|import\s*\(?\s*)['"`](?:n
 # A dynamic `import(…)` or `require(…)` whose target isn't a plain string (a variable, `${…}`): it can't be
 # read, so it counts as reaching outside (Copilot, PR #125).
 _JS_DYNAMIC = re.compile(r"""(?<![\w.$])(?:import|require)\s*\((?!\s*['"`](?:node:)?[\w@/.-]+['"`]\s*[,)])""")
+_JS_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 # Built-in globals that reach the network without an import (Node 18+).
 _JS_GLOBALS = {"fetch": re.compile(r"(?<![\w.$])fetch\s*\("), "WebSocket": re.compile(r"\bnew\s+WebSocket\b")}
 
@@ -130,8 +131,8 @@ def _python(code: str, view: TestView) -> None:
             outside |= {alias.name.split(".")[0] for alias in node.names} & PY_OUTSIDE
         elif isinstance(node, ast.ImportFrom) and node.module:
             outside |= {node.module.split(".")[0]} & PY_OUTSIDE
-            if node.module == "os":
-                outside |= {f"os.{a.name}" for a in node.names if a.name.startswith(_PY_OS_RUN)}
+            if node.module == "os":  # `from os import *` brings `system` in too (Copilot, PR #125)
+                outside |= {f"os.{a.name}" for a in node.names if a.name == "*" or a.name.startswith(_PY_OS_RUN)}
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -147,6 +148,7 @@ def _python(code: str, view: TestView) -> None:
 def _javascript(code: str, view: TestView) -> None:
     view.parsed = False
     view.checks = [Check(i, _one_line(line)) for i, line in enumerate(view.lines, 1) if "expect(" in line]
+    code = _JS_BLOCK_COMMENT.sub(" ", code)  # `require/* x */('child_process')` (Copilot, PR #125)
     names = (m.group(1) for m in _JS_IMPORT.finditer(code))  # `dns/promises` is `dns`; `@scope/x` stays whole
     used = {n if n.startswith("@") else n.split("/")[0] for n in names} & JS_OUTSIDE
     if _JS_DYNAMIC.search(code):

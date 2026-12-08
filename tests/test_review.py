@@ -785,6 +785,9 @@ def test_what_counts_as_a_check(code: str, checks: list[tuple[int, str]], warnin
         ("vitest", "const c = await import(name);\nexpect(c).toBeTruthy();\n", "it uses a dynamic import"),
         ("vitest", "const c = require(`./${name}`);\nexpect(c).toBeTruthy();\n", "it uses a dynamic import"),
         ("vitest", "const h = require( './helpers' );\nconst g = await import(\n  './b'\n);\nexpect(h).toBe(g);\n", ""),
+        ("pytest", "from os import *\n\ndef test_x():\n    assert system('true') == 0\n", "it uses os.*"),
+        ("vitest", "c = require/* x */('node:child_process');\nexpect(c).toBeTruthy();\n", "it uses child_process"),
+        ("vitest", "import c from /* x */ 'node:child_process';\nexpect(c).toBeTruthy();\n", "it uses child_process"),
         ("vitest", "const h = require('./helpers');\nexpect(vi.importActual).toBeTruthy();\n", ""),
         ("vitest", "const ws = new WebSocket('ws://x');\nexpect(ws).toBeTruthy();\n", "it uses WebSocket"),
         ("vitest", "import { prefetch } from './a';\nexpect(client.fetch(prefetch())).toBe(1);\n", ""),  # not global

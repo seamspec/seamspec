@@ -41,4 +41,5 @@ None yet. Candidate once merged: "seamspec review lists a proposed test's checks
 
 - A review of several rules fits on one or two screens.
 - A person can approve a test without reading its code. The check list, the warnings and red-green are what stand between them and a weak or harmful test; the network/subprocess case still forces the code on screen.
+- **The trigger is a reading aid, not a sandbox.** It reads imports and a few calls with `ast` (Python) or patterns (JavaScript); a test written to hide what it does can get past it. It catches the ordinary ways a test reaches outside; red-green, `/seamspec:explain` (which reads the whole file), `--full` and the person cover the rest. Rarer ways around it are follow-ups, not blockers (Copilot rounds on PR #125).
 - Supersedes ADR-20261011-8013 item 4 ("the full test, easier to read") for the terminal; the rest of that ADR stands.
