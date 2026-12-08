@@ -426,7 +426,8 @@ def approve(
     via: Via = "terminal",
     client: str | None = None,
 ) -> ApprovalResult:
-    """PROPOSED → LOCKED. The caller has shown the human the full harness (§12.4.3 rule 4).
+    """PROPOSED → LOCKED. The caller has shown the human the test's card and checks, and the whole
+    test where §15.1 says so (§12.4.3 rule 4).
 
     Approval writes the runner config fingerprints. If the runner config changed since it was last
     confirmed, the caller must pass `confirm_config`: the fingerprints of exactly the bytes it showed

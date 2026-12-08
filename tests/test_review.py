@@ -361,8 +361,10 @@ def test_approve_and_reject_in_one_pass(in_repo: Path) -> None:
     assert out.exit_code == 0, out.output
     assert "Fails without your change: YES" in out.output
     assert "Fails without your change: NO" in out.output
-    assert "| from src.queue import jitter" in out.output  # the full test is shown before the prompt
-    assert out.output.index("| from src.queue import jitter") < out.output.index("[a]pprove")
+    # The card names the test file and lists its checks before the prompt; the code itself isn't printed.
+    assert f"For entire test script refer to: .seamspec/proposed/{good}/test_{good}.py" in out.output
+    assert out.output.index("For entire test script refer to") < out.output.index("[a]pprove")
+    assert "| from src.queue import jitter" not in out.output
     store = Store(in_repo)
     assert store.get(good).status == InvStatus.LOCKED
     assert store.get(weak).status == InvStatus.REJECTED
@@ -638,23 +640,60 @@ READABLE_TEST = (
 )
 
 
-def test_review_shows_a_summary_then_the_checks_then_the_full_test(in_repo: Path) -> None:
+def test_review_shows_a_card_then_the_checks_and_names_the_test_file(in_repo: Path) -> None:
+    """ADR-20261208-5b2e: the card and the check lines, the test file named, the code not printed."""
     inv_id = propose(in_repo, code=READABLE_TEST)["id"]
     propose(in_repo)
     out = runner.invoke(app, ["review"], input="n\ns\nn\ns\n").output
-    card = out[out.index(f"Proposed rule 1 of 2 · {inv_id}") :]
-    order = ["  Title:  ", "  Rule:   ", "  Where:  ", "  Why:    ", "  Test:   ", "What this test checks",
-             "The full test", "Run it now"]  # fmt: skip
+    card = out[out.index(f"Proposed rule 1 of 2 · {inv_id}") : out.index("Proposed rule 2 of 2")]
+    order = ["  Title:  ", "  Rule:   ", "  Where:  ", "  Why:    ", "  Test:   8 lines · 2 checks (runner: pytest)",
+             f"          For entire test script refer to: .seamspec/proposed/{inv_id}/test_{inv_id}.py",
+             "What this test checks", "Run it now"]  # fmt: skip
     positions = [card.index(part) for part in order]
-    assert positions == sorted(positions), "summary first, then the checks, then the test, then the question"
-    assert "· 8 lines · 2 checks" in card
+    assert positions == sorted(positions), "card first, then the checks, then the question"
     assert "What this test checks (read from the test file by SeamSpec):" in card
     assert "       7  assert delay <= 30" in card and "       8  assert delay > 0, " in card
-    assert "       6  " not in card.split("The full test")[0]  # the commented-out assert isn't listed
-    # The full test follows in full, with the check lines marked.
+    assert "       6  " not in card  # the commented-out assert isn't listed
+    assert "The full test" not in card and "backoff_delay(100)" not in card
+
+
+def test_review_full_prints_the_whole_test(in_repo: Path) -> None:
+    inv_id = propose(in_repo, code=READABLE_TEST)["id"]
+    out = runner.invoke(app, ["review", "--full"], input="n\ns\n").output
+    card = out[out.index(f"Proposed rule 1 of 1 · {inv_id}") :]
+    assert card.index("What this test checks") < card.index("The full test (check lines are marked >):")
+    assert card.index("The full test") < card.index("Run it now")
     assert "       7 >     assert delay <= 30" in card and "       6 |     # assert this comment is not a check" in card
     assert "       1 | from src.queue import backoff_delay" in card
-    assert "Proposed rule 2 of 2" in out
+
+
+def test_a_test_that_reaches_outside_is_always_shown_in_full(in_repo: Path) -> None:
+    """The one case where the code is what matters: it uses the network or runs other programs."""
+    code = "import subprocess\n\n\ndef test_runs():\n    assert subprocess.run(['true']).returncode == 0\n"
+    propose(in_repo, code=code)
+    out = runner.invoke(app, ["review"], input="n\ns\n").output
+    assert "The full test (check lines are marked >, shown because it uses subprocess):" in out
+    assert "       1 | import subprocess" in out
+
+
+def test_approve_shows_the_card_and_full_on_request(in_repo: Path) -> None:
+    inv_id = propose(in_repo, code=READABLE_TEST)["id"]
+    short = runner.invoke(app, ["approve", inv_id], input="n\n").output
+    assert "For entire test script refer to:" in short and "backoff_delay(100)" not in short
+    full = runner.invoke(app, ["approve", inv_id, "--full"], input="n\n").output
+    assert "       3 | " in full or "backoff_delay(100)" in full
+
+
+def test_a_decision_shows_its_card_and_file(in_repo: Path) -> None:
+    from seamspec.core import adr
+
+    record = adr.create(Store(in_repo), "Keep retries in the queue", "We decided this.", "A long body line.",
+                        ["none"], ["src/queue.py"])  # fmt: skip
+    out = runner.invoke(app, ["review"], input="s\n").output
+    assert f"For the entire decision refer to: .seamspec/adrs/{record.path.name}" in out
+    assert "A long body line." not in out
+    full = runner.invoke(app, ["review", "--full"], input="s\n").output
+    assert "A long body line." in full
 
 
 def test_review_warns_about_a_test_with_no_checks_and_a_long_one(in_repo: Path) -> None:
@@ -664,7 +703,7 @@ def test_review_warns_about_a_test_with_no_checks_and_a_long_one(in_repo: Path) 
     propose(in_repo, code=long_test)
     out = runner.invoke(app, ["review"], input="n\ns\nn\ns\n").output
     assert "! no recognized assert / expect checks found: look for checks made another way" in out
-    assert "! it imports subprocess: a behavior test rarely needs the network or other programs" in out
+    assert "! it uses subprocess: a behavior test rarely needs the network or other programs" in out
     assert "! long test (92 lines): a rule test should be short enough to read" in out
     assert out.count("What this test checks") == 1  # the test without checks has no list
 
@@ -704,7 +743,7 @@ def test_vitest_checks_are_labeled_as_a_plain_scan() -> None:
         ("def test_x(self):\n    self.assertEqual(1, 1)\n", [(2, "self.assertEqual(1, 1)")], None),
         ("def test_x():\n    assert (\n        1\n        == 1\n    )\n", [(2, "assert ( 1 == 1 )")], None),
         ("def test_x(:\n    assert 1\n", [(2, "assert 1")], "couldn't be parsed as Python"),
-        ("import requests\n\ndef test_x():\n    assert requests\n", [(4, "assert requests")], "it imports requests"),
+        ("import requests\n\ndef test_x():\n    assert requests\n", [(4, "assert requests")], "it uses requests"),
         ("def test_x():\n    pass\n", [], "no recognized assert / expect checks found"),
         (
             "import pytest\n\ndef test_x():\n    if 1 != 1:\n        pytest.fail('no')\n",
@@ -726,3 +765,34 @@ def test_what_counts_as_a_check(code: str, checks: list[tuple[int, str]], warnin
     view = testview.analyze(code, "pytest")
     assert [(c.line, c.text) for c in view.checks] == checks
     assert (warning is None and not view.warnings) or any(warning in w for w in view.warnings)
+
+
+@pytest.mark.parametrize(
+    ("runner_name", "code", "whole"),
+    [
+        ("pytest", "import os\n\ndef test_x():\n    assert os.system('true') == 0\n", "it uses os.system"),
+        ("pytest", "from os import popen\n\ndef test_x():\n    assert popen('true')\n", "it uses os.popen"),
+        ("pytest", "import urllib3\n\ndef test_x():\n    assert urllib3\n", "it uses urllib3"),
+        ("pytest", "import os\n\ndef test_x():\n    assert os.getcwd()\n", ""),  # `os` alone is fine
+        ("pytest", "def test_x():\n    pass\n", "no checks were recognized"),
+        ("pytest", "import subprocess\ndef test_x(:\n    assert 1\n", "the file couldn't be parsed"),
+        ("vitest", "const r = await fetch('https://example.com');\nexpect(r.ok).toBe(true);\n", "it uses fetch"),
+        ("vitest", "const c = await import('node:child_process');\nexpect(c).toBeTruthy()\n", "it uses child_process"),
+        ("vitest", "import dns from 'node:dns/promises';\nexpect(dns).toBeTruthy();\n", "it uses dns"),
+        ("vitest", "const ws = new WebSocket('ws://x');\nexpect(ws).toBeTruthy();\n", "it uses WebSocket"),
+        ("vitest", "import { prefetch } from './a';\nexpect(client.fetch(prefetch())).toBe(1);\n", ""),  # not global
+    ],
+)  # fmt: skip
+def test_when_the_card_is_not_enough(runner_name: str, code: str, whole: str) -> None:
+    """Gemini review R13-F01: the whole test is printed when it reaches outside, or when the check
+    list can't stand in for the code."""
+    from seamspec.core import testview
+
+    assert testview.analyze(code, runner_name).whole == whole
+
+
+def test_a_test_with_no_checks_is_shown_in_full(in_repo: Path) -> None:
+    propose(in_repo, code="from src.queue import backoff_delay\n\n\ndef test_quiet():\n    backoff_delay(1)\n")
+    out = runner.invoke(app, ["review"], input="n\ns\n").output
+    assert "The full test (check lines are marked >, shown because no checks were recognized):" in out
+    assert "       5 |     backoff_delay(1)" in out

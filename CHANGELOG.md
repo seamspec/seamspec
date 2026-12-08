@@ -4,6 +4,9 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+- **`seamspec review` shows a short card for each rule instead of the whole test.** Each rule shows its title, rule, where it applies and why, then `Test: <n> lines · <n> checks`, *"For entire test script refer to: <path>"*, any warnings, and the lines the test checks. A test that uses the network or runs other programs, or one whose checks SeamSpec can't list, is still printed in full (the heading says why), and `seamspec review --full` (also on `approve` and `supersede`) prints every test as before. Proposed decisions point to their file the same way; `--full` prints the text.
+
 ## [0.1.2] - 2026-11-21
 
 Fixes the Claude Code plugin install on older Claude Code versions.

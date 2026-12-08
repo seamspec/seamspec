@@ -21,9 +21,28 @@ LONG_TEST_LINES = 80
 CHECK_TEXT_MAX = 110
 
 # Modules a behavior test rarely needs: it should exercise the project's code, not the network or other programs.
-PY_OUTSIDE = {"subprocess", "socket", "requests", "urllib", "http", "httpx", "aiohttp", "ftplib", "smtplib"}
-JS_OUTSIDE = {"child_process", "http", "https", "net", "node-fetch", "axios", "undici"}
-_JS_IMPORT = re.compile(r"""(?:from\s+|require\(\s*|import\s+)['"](?:node:)?([\w@/.-]+)['"]""")
+PY_OUTSIDE = {
+    "subprocess",
+    "socket",
+    "requests",
+    "urllib",
+    "urllib3",
+    "http",
+    "httpx",
+    "aiohttp",
+    "ftplib",
+    "smtplib",
+    "pty",
+    "webbrowser",
+    "ctypes",
+}
+# `os` functions that run another program (`os.system(...)`, `from os import popen`).
+_PY_OS_RUN = ("system", "popen", "exec", "spawn", "posix_spawn", "fork")
+JS_OUTSIDE = {"child_process", "http", "http2", "https", "net", "tls", "dns", "dgram", "node-fetch", "axios", "undici"}
+# `from 'x'`, `require('x')`, `import 'x'` and dynamic `import('x')`.
+_JS_IMPORT = re.compile(r"""(?:from\s+|require\(\s*|import\s*\(?\s*)['"](?:node:)?([\w@/.-]+)['"]""")
+# Built-in globals that reach the network without an import (Node 18+).
+_JS_GLOBALS = {"fetch": re.compile(r"(?<![\w.$])fetch\s*\("), "WebSocket": re.compile(r"\bnew\s+WebSocket\b")}
 
 
 @dataclass
@@ -38,6 +57,8 @@ class TestView:
     checks: list[Check] = field(default_factory=list)
     parsed: bool = True  # False: the checks come from a plain text scan, not from a parse
     warnings: list[str] = field(default_factory=list)
+    outside: set[str] = field(default_factory=set)  # network / other-program modules or calls it uses
+    whole: str = ""  # why the card isn't enough and the whole test should be shown; "" when it is enough
 
     @property
     def check_lines(self) -> set[int]:
@@ -74,6 +95,7 @@ def _python(code: str, view: TestView) -> None:
     except (SyntaxError, ValueError):
         view.parsed = False
         view.warnings.append("the test file couldn't be parsed as Python, so the check list is a plain text scan")
+        view.whole = "the file couldn't be parsed"  # its imports weren't read either
         view.checks = [
             Check(i, _one_line(line)) for i, line in enumerate(view.lines, 1) if line.lstrip().startswith("assert ")
         ]
@@ -101,6 +123,16 @@ def _python(code: str, view: TestView) -> None:
             outside |= {alias.name.split(".")[0] for alias in node.names} & PY_OUTSIDE
         elif isinstance(node, ast.ImportFrom) and node.module:
             outside |= {node.module.split(".")[0]} & PY_OUTSIDE
+            if node.module == "os":
+                outside |= {f"os.{a.name}" for a in node.names if a.name.startswith(_PY_OS_RUN)}
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "os"
+            and node.func.attr.startswith(_PY_OS_RUN)
+        ):
+            outside.add(f"os.{node.func.attr}")
     view.checks = [Check(line, text) for line, text in sorted(found.items())]
     _outside_warning(view, outside)
 
@@ -108,13 +140,17 @@ def _python(code: str, view: TestView) -> None:
 def _javascript(code: str, view: TestView) -> None:
     view.parsed = False
     view.checks = [Check(i, _one_line(line)) for i, line in enumerate(view.lines, 1) if "expect(" in line]
-    _outside_warning(view, {m.group(1) for m in _JS_IMPORT.finditer(code)} & JS_OUTSIDE)
+    names = (m.group(1) for m in _JS_IMPORT.finditer(code))  # `dns/promises` is `dns`; `@scope/x` stays whole
+    used = {n if n.startswith("@") else n.split("/")[0] for n in names} & JS_OUTSIDE
+    _outside_warning(view, used | {name for name, pattern in _JS_GLOBALS.items() if pattern.search(code)})
 
 
 def _outside_warning(view: TestView, modules: set[str]) -> None:
+    view.outside = set(modules)
     if modules:
         names = ", ".join(sorted(modules))
-        view.warnings.append(f"it imports {names}: a behavior test rarely needs the network or other programs")
+        view.warnings.append(f"it uses {names}: a behavior test rarely needs the network or other programs")
+        view.whole = view.whole or f"it uses {names}"
 
 
 def analyze(code: str, runner: str) -> TestView:
@@ -128,6 +164,7 @@ def analyze(code: str, runner: str) -> TestView:
             "no recognized assert / expect checks found: look for checks made another way (a helper, an "
             "exception); if there are none, this test passes whatever the code does",
         )
+        view.whole = view.whole or "no checks were recognized"
     if len(view.lines) > LONG_TEST_LINES:
         view.warnings.append(f"long test ({len(view.lines)} lines): a rule test should be short enough to read")
     return view

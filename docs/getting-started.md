@@ -73,9 +73,8 @@ seamspec review
 ```
 
 For each proposed rule, you see:
-- the rule;
-- its full test;
-- what the test checks;
+- the rule, where it applies and why it was proposed;
+- what the test checks, and where the test file is (`seamspec review --full` prints every test; a test that uses the network or runs other programs is always printed);
 - whether it **fails without the change** (proof the test protects something real).
 
 Answer `a` to approve, `r` to reject (optionally recording why as a dead end), `s` to skip, or `q` to stop. Before deciding, you can ask the agent for `/seamspec:explain`: a separate, read-only reviewer agent that didn't write the rules explains each one in plain words.
