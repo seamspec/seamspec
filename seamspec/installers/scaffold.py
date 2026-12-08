@@ -207,8 +207,18 @@ def _braindump(root: Path, report: InitReport) -> None:
         report.add(path, "skipped (its name has a line break, which .gitignore can't hold)")
         return
     atomic_write(where, _template("BRAINDUMP.md"))
-    merge_gitignore(root, tuple(patterns), header="SeamSpec: your personal scratchpad (remove this line to share it)")
+    ignored = merge_gitignore(
+        root, tuple(patterns), header="SeamSpec: your personal scratchpad (remove this line to share it)"
+    )
+    if ignored != "unchanged":  # `.gitignore` was reported before this line was added: say it changed
+        report.actions = [(p, ignored if p == ".gitignore" and w == "unchanged" else w) for p, w in report.actions]
     report.add(path, "created (git-ignored)")
+
+
+def _ours(path: str | None) -> bool:
+    """Whether the hook at `path` was written by SeamSpec (for any folder)."""
+    hook = Path(path) if path else None
+    return hook is not None and hook.is_file() and git_hooks.hook_folder(hook.read_text("utf-8", "replace")) is not None
 
 
 def init(
@@ -291,6 +301,6 @@ def init(
         report.hook = git_hooks.install_pre_commit(root)
     elif cfg.mode == "advisory":  # advisory never runs tests automatically: remove SeamSpec's own hook
         removed = git_hooks.uninstall_pre_commit(root)
-        if removed.status == "removed":
-            report.hook = removed
+        if removed.status == "removed" or (removed.status == "manual" and _ours(removed.path)):
+            report.hook = removed  # removed, or another folder's SeamSpec hook left in place
     return report

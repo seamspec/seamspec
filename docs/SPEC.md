@@ -2200,7 +2200,7 @@ Per antigravity.google/docs (hooks, rules, MCP, skills; read 2026-10-13) and the
 
 ### 16.4 git pre-commit
 
-Installed by `init` (only with auto-run consent) into the repo's hooks directory, respecting `core.hooksPath` and worktrees. It never overwrites a hook it didn't write: with an existing hook, or with `pre-commit` / Husky / Lefthook detected, `init` prints the line to add instead (ADR-20261005-8e80).
+Installed by `init` (only with auto-run consent) into the repo's hooks directory, respecting `core.hooksPath` and worktrees. It never overwrites a hook it didn't write: with an existing hook, or with `pre-commit` / Husky / Lefthook detected, `init` prints the line to add instead (ADR-20261005-8e80). A repository has one pre-commit hook, and SeamSpec's runs the gate in one folder: `init` never replaces or removes SeamSpec's hook when it runs SeamSpec for **another folder** of the repository. It reports `manual`, says the rules here aren't checked at commit, and says to keep one `.seamspec/` at the repository root with each rule scoped to its folder; `doctor` warns the same. Switching to advisory removes SeamSpec's hook only when it is this folder's and nothing else relies on it: not while another git worktree's project in the same folder is set up and not advisory (worktrees share one hooks folder), and never in a `core.hooksPath` outside the repository (ADR-20261208-8c3d). One check for several folders is v0.2 monorepo work.
 
 ```sh
 #!/bin/sh
@@ -2506,7 +2506,7 @@ Python ≥ 3.11. Dependencies: `mcp` (2.x), `pydantic>=2`, `typer`, `rich`, `pat
 - **Trust** (`.local/trust.json`): `trust_hash()` covers every runner's full settings (command, env, paths, report, config files), `execution.env_passthrough` and the trust level. At `trust_level = "harness"` it also covers the hash of every `LOCKED` test, so any new or changed approved test needs re-trust. `state()` explains why a clone isn't trusted and lists tests that are new since the last trust; `grant()` records who trusted and when.
 - `execution_permitted(store, cfg) -> (allowed, why)`: not advisory, consent given, clone trusted. Used by the Stop hook (week 3); `verify --gate` applies the same checks.
 - `tree.changed_files(root)`: changed vs `HEAD` (staged and unstaged) plus untracked, non-ignored files, relative to the SeamSpec root; `None` outside git, in which case `--changed` runs everything.
-- `git_hooks.install_pre_commit(root)` → `created | updated | unchanged | manual | skipped`, per §16.4.
+- `git_hooks.install_pre_commit(root)` → `created | updated | unchanged | manual | skipped`, per §16.4. `uninstall_pre_commit(root)` → `removed | absent | manual`: it removes only SeamSpec's hook for this folder. `hook_folder(text)` gives the folder a SeamSpec hook runs in (`""` for the repository root, None if the hook isn't SeamSpec's). Both install and uninstall leave a hook for another folder as `manual`; `shared_with(root, prefix)` gives why another worktree (same folder, set up and not advisory, or its config deleted on disk but still in its `HEAD`; worktrees listed with `-z`, and a failed listing keeps the hook) or another repository (hooks folder outside this one) may rely on the hook, and uninstall and `doctor`'s advisory warning leave such a hook alone (ADR-20261208-8c3d).
 - **Tested end to end with real `git commit` and the installed hook** (`tests/test_trust_gate.py`, `tests/test_verifier_vitest.py`): a regression is blocked with the rule named in pytest and vitest repos, a silent retirement is blocked, and an untrusted clone runs nothing.
 
 ### 19.8b `seamspec/core/redgreen.py`, `seamspec/review.py` — implemented (week 2)
@@ -2818,12 +2818,18 @@ The fixes from dogfooding 0.1.0 on the owner's project (SessionWalk), PRs #110 t
 
 Found setting up the company demo on a work laptop (PR #121): `init --plugin` works on Claude Code versions that reject `--json` on `claude plugin marketplace add`, and `doctor` reminds about a failed plugin install until it is fixed.
 
+### v0.1.3 — the review card, and the commit check in a second folder
+
+Found using 0.1.2 on the owner's projects (2026-12-08). `seamspec review` shows each proposed rule as a short card with its checks and a pointer to the test file, instead of the whole test. In a repository with a `.seamspec/` in two folders, `init` no longer replaces or removes the commit check the other folder relies on, and `doctor` says when this folder's rules aren't checked at commit (ADR-20261208-8c3d). The linter and plugin fixes planned with them move to 0.1.4.
+
 ### v0.2 — in this order (ADR-20261107-dbf9, amending ADR-20261011-0995)
 
 1. **More presets**: jest, Go, Rust (cargo), `custom` (§12A.2). Today only pytest and vitest projects can use SeamSpec.
 2. **Rules from an existing notes file**: read a project's `CLAUDE.md`, `AGENTS.md` or similar and propose one tested rule per agreement.
 3. **OpenSpec importer** (`origin.type = "import"`).
 4. **Remaining host work**: edit-time context and edit protection on Cursor, VS Code and Antigravity, where v0.1 ships the rules, the tools, the session-start and stop hooks and the commit gate. Sized before it is scheduled: it needs each tool's edit-tool names.
+
+**Monorepos** (the owner's decision, 2026-12-08, ADR-20261208-8c3d): a `.seamspec/` per service under one git repository, a workspace file at the root listing them, one commit check and one CI workflow that check every service, and hooks that find the service from the edited file. Until then, SeamSpec supports one `.seamspec/` per repository.
 
 Also in v0.2, smaller: `verify --proposed` that can run the way the commit check does (on the staged files); decisions listed by `seamspec context`. Considered: a warning when a proposed test gives different results on repeated runs.
 

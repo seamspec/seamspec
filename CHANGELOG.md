@@ -7,6 +7,10 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 ### Changed
 - **`seamspec review` shows a short card for each rule instead of the whole test.** Each rule shows its title, rule, where it applies and why, then `Test: <n> lines · <n> checks`, *"For entire test script refer to: <path>"*, any warnings, and the lines the test checks. A test that uses the network or runs other programs, or one whose checks SeamSpec can't list, is still printed in full (the heading says why), and `seamspec review --full` (also on `approve` and `supersede`) prints every test as before. Proposed decisions point to their file the same way; `--full` prints the text.
 
+### Fixed
+- **`seamspec init` in a second folder no longer takes over the commit check.** A git repository has one pre-commit hook. In a repository with a `.seamspec/` in two folders (for example `services/web` and `services/api`), `init` in the second folder replaced the first folder's hook, so the first folder's rules were no longer checked at commit, and switching a folder to advisory deleted it. Switching to advisory in one git worktree also deleted the hook every other worktree of the repository shares. `init` now leaves another folder's hook as it is and says the rules in this folder aren't checked at commit, and advisory mode keeps a hook another worktree still uses. `seamspec doctor` warns the same. SeamSpec supports one `.seamspec/` per repository for now: put it at the repository root and scope each rule to its folder (e.g. `services/web/**`). Full monorepo support is planned for 0.2.
+- **`seamspec init` says when it adds the `BRAINDUMP.md` line to `.gitignore`.** It printed `unchanged .gitignore`, then added the line.
+
 ## [0.1.2] - 2026-11-21
 
 Fixes the Claude Code plugin install on older Claude Code versions.

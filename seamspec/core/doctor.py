@@ -185,10 +185,18 @@ def _local_checks(root: Path, cfg: Any, records: dict[str, dict[str, Any]], repo
     hooks = _git(root, "rev-parse", "--git-path", "hooks")
     hook = (root / hooks.strip() / "pre-commit") if hooks else None
     text = hook.read_text(encoding="utf-8", errors="replace") if hook and hook.is_file() else ""
+    folder = git_hooks.hook_folder(text)
+    prefix = _git(root, "rev-parse", "--show-prefix")  # None: git can't say, so no folder comparison
+    here = prefix.strip().rstrip("/") if prefix is not None else None
     if cfg.mode != "advisory" and hooks is not None and git_hooks.GATE not in text:
         report.add("warning", "pre-commit hook",
                    f"no git pre-commit hook runs `{git_hooks.GATE}` here: rerun `seamspec init`")  # fmt: skip
-    if cfg.mode == "advisory" and git_hooks.MARKER in text:
+    elif cfg.mode != "advisory" and folder is not None and here is not None and folder != here:  # ADR-20261208-8c3d
+        report.add("warning", "pre-commit hook",
+                   f"the commit check runs SeamSpec for {git_hooks.where(folder)}, not this folder: the rules "
+                   f"here are not checked at commit. {git_hooks.ONE_PER_REPO}")  # fmt: skip
+    # SeamSpec's hook, for this folder, that no other worktree or repository relies on (R13-F03)
+    if cfg.mode == "advisory" and here is not None and folder == here and git_hooks.shared_with(root, here) is None:
         report.add("warning", "pre-commit hook", "advisory mode, but SeamSpec's pre-commit hook is still installed "
                    "(it runs nothing in advisory mode): rerun `seamspec init` to remove it")  # fmt: skip
     report.checks.append("claude plugin")
