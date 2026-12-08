@@ -148,7 +148,7 @@ def test_review_accepts_or_rejects_a_proposed_decision(tmp_path: Path, human: No
     status = json.loads(runner.invoke(app, ["status", "--json"]).output)
     assert status["awaiting_review"] == 2
     out = runner.invoke(app, ["review"], input="a\nr\n")
-    assert "2 proposed decision(s)" in out.output and "Do one." in out.output
+    assert "2 proposed decision(s)" in out.output and "For the entire decision refer to:" in out.output
     first, second = sorted((one, two), key=lambda i: out.output.index(f"· {i}"))  # shown in id order
     assert adr.get(store, first).status == "ACCEPTED" and adr.get(store, second).status == "REJECTED"
     events = [json.loads(line)["event"] for line in (store.local / "journal.jsonl").read_text().splitlines()

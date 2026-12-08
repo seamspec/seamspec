@@ -829,6 +829,7 @@ def _human_only() -> None:
 
 
 _show_invariant = review_mod.show_invariant
+FULL_HELP = "Print each test (and decision) in full, not only its card."
 
 
 def _get_invariant(store: Store, inv_id: str) -> Invariant:
@@ -842,12 +843,16 @@ def _get_invariant(store: Store, inv_id: str) -> Invariant:
 
 
 @app.command()
-def approve(inv_id: Annotated[str, typer.Argument(help="PROPOSED invariant to lock.")]) -> None:
-    """Lock a proposed invariant (human only). Shows its full test first, then runs it."""
+def approve(
+    inv_id: Annotated[str, typer.Argument(help="PROPOSED invariant to lock.")],
+    full: Annotated[bool, typer.Option("--full", help=FULL_HELP)] = False,
+) -> None:
+    """Lock a proposed invariant (human only). Shows its card and checks first (`--full`: the whole
+    test), then runs it."""
     _human_only()
     _root_dir, cfg, store = _open()
     inv = _get_invariant(store, inv_id)
-    _show_invariant(store, inv)
+    _show_invariant(store, inv, full=full)
     if not review_mod.identity_ok(store):
         raise _fail("not approved: set the address, then run `seamspec approve` again", code=1)
     confirm_config: dict[str, str] | None = None
@@ -891,6 +896,7 @@ def supersede(
     request: Annotated[
         bool, typer.Option("--request", help="Agent: only ask for the supersede; a human approves it later.")
     ] = False,
+    full: Annotated[bool, typer.Option("--full", help=FULL_HELP)] = False,
 ) -> None:
     """Retire a LOCKED invariant (human), or request that (agent, with --request)."""
     _root_dir, cfg, store = _open()
@@ -904,7 +910,7 @@ def supersede(
         return
     _human_only()
     inv = _get_invariant(store, inv_id)
-    _show_invariant(store, inv)
+    _show_invariant(store, inv, full=full)
     pending = requests.get(store, inv_id)
     if pending:
         typer.echo(f"  pending request: {pending.reason} (replacement: {pending.replacement_id or 'none'})")
@@ -933,13 +939,14 @@ def retire_dead_end(
 
 
 @app.command()
-def review() -> None:
+def review(full: Annotated[bool, typer.Option("--full", help=FULL_HELP)] = False) -> None:
     """Review everything waiting for you: runner config changes, new dead ends, supersede requests,
-    and proposed rules (each with its full test and a red-green check). Human only."""
+    proposed decisions, and proposed rules (each with what its test checks and a red-green check).
+    Human only."""
     _human_only()
     _root_dir, cfg, store = _open()
     try:
-        review_mod.run(store, cfg)
+        review_mod.run(store, cfg, full=full)
     except (RecordError, lifecycle.LifecycleError) as exc:
         raise _fail(str(exc)) from None
 

@@ -2,7 +2,7 @@
 
 Order: runner config changes (they gate approvals) → dead ends recorded since the last review
 (so wrong ones get retired early, §11.3) → supersede requests → proposed invariants, oldest first,
-each with its full test and an optional red-green check (§11.4).
+each with its card, its checks and an optional red-green check (§11.4) → proposed decisions.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 
 import typer
 
@@ -68,6 +69,14 @@ def cut(text: str, limit: int = TEXT_MAX) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def _rel(store: Store, path: Path) -> str:
+    """A path as the person would type it from the project folder."""
+    try:
+        return path.resolve().relative_to(store.root.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def divider(label: str) -> None:
     """Each item starts with a rule and a line saying where the reviewer is: one item, one block."""
     typer.echo("")
@@ -75,11 +84,13 @@ def divider(label: str) -> None:
     typer.echo(_style(label, bold=True))
 
 
-def show_invariant(store: Store, inv: Invariant, position: str | None = None) -> None:
-    """A rule for the reviewer: summary first, then what its test checks, then the full test (SPEC
-    §15.1, ADR-20261011-8013). Everything comes from the record or is read out of the test file;
-    nothing the agent wrote *about* its test is shown. The full test always follows: approval means
-    the human saw it (§12.4.3 rule 4)."""
+def show_invariant(store: Store, inv: Invariant, position: str | None = None, full: bool = False) -> None:
+    """A rule for the reviewer: a card, then what its test checks (SPEC §15.1, ADR-20261011-8013,
+    ADR-20261208-5b2e). Everything comes from the record or is read out of the test file; nothing the
+    agent wrote *about* its test is shown. The test itself is named with its path, not printed, unless
+    `full` (`--full`) or `TestView.whole` says the card isn't enough (it uses network or other-program
+    modules or calls, no checks were recognized, or a Python file couldn't be parsed): then the code
+    is the part to read, so it is shown in full, with the reason (§12.4.3 rule 4)."""
     divider(f"{position or f'Rule [{inv.status.value}]'} · {inv.id}")
     typer.echo(f"  Title:  {inv.title}")
     if inv.critical:  # ADR-20261013-c1a9
@@ -98,7 +109,8 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None) ->
         typer.echo(_style("  ! the test file is missing", bold=True))
         return
     view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.runner)
-    typer.echo(f"  Test:   {where} · {view.facts()}")
+    typer.echo(f"  Test:   {view.facts()} (runner: {inv.verification.runner})")
+    typer.echo(f"          For entire test script refer to: {inv.verification.harness_path}")
     for warning in view.warnings:
         typer.echo(_style(f"  ! {warning}", bold=True))
 
@@ -107,7 +119,10 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None) ->
         typer.echo(f"\n  What this test checks ({how}):")
         for check in view.checks:
             typer.echo(f"    {check.line:>4}  {check.text}")
-    typer.echo("\n  The full test (check lines are marked >):")
+    if not full and not view.whole:
+        return
+    why = "" if full else f", shown because {view.whole}"
+    typer.echo(f"\n  The full test (check lines are marked >{why}):")
     marked = view.check_lines
     for number, line in enumerate(view.lines, 1):
         if number in marked:
@@ -239,7 +254,8 @@ def pending_decisions(store: Store) -> list[adr.Adr]:
     return sorted((a for a in adr.load_all(store) if a.status == "PROPOSED" and not a.invariants), key=lambda a: a.id)
 
 
-def run(store: Store, cfg: Config) -> Tally:
+def run(store: Store, cfg: Config, full: bool = False) -> Tally:
+    """`full`: print each test and decision in full, not only its card (`seamspec review --full`)."""
     tally = Tally()
     started = utcnow()  # dead ends created while reviewing still count as new next time
     previous = _last_review(store)
@@ -268,9 +284,9 @@ def run(store: Store, cfg: Config) -> Tally:
     try:
         config_ok = _review_config(store, cfg) if config_changed else True
         _review_dead_ends(store, dead_ends, tally, seen)
-        _review_requests(store, cfg, reqs, config_ok, tally)
-        _review_proposals(store, cfg, proposals, config_ok, tally)
-        _review_decisions(store, decisions, tally)
+        _review_requests(store, cfg, reqs, config_ok, tally, full)
+        _review_proposals(store, cfg, proposals, config_ok, tally, full)
+        _review_decisions(store, decisions, tally, full)
     except Quit:
         typer.echo("Stopped. Anything not decided stays waiting.")
         if len(seen) < len(dead_ends):  # quit inside the dead-end list: keep the rest "new"
@@ -289,7 +305,7 @@ def identity_ok(store: Store) -> bool:
     return typer.confirm("Continue with this address?", default=True)
 
 
-def _review_decisions(store: Store, decisions: list[adr.Adr], tally: Tally) -> None:
+def _review_decisions(store: Store, decisions: list[adr.Adr], tally: Tally, full: bool = False) -> None:
     """Decisions with no test of their own, e.g. sorted from BRAINDUMP.md (ADR-20261013-d9e4). Accepting
     one records the decision; it enforces nothing."""
     if decisions:
@@ -298,9 +314,12 @@ def _review_decisions(store: Store, decisions: list[adr.Adr], tally: Tally) -> N
         divider(f"Proposed decision {n} of {len(decisions)} · {record.id}")
         typer.echo(f"  Title:  {record.title}")
         typer.echo(f"  Where:  {', '.join(record.scopes) or '(not given)'}")
-        for line in record.body.splitlines():
-            if not line.startswith("# "):
-                typer.echo(f"  {line}" if line else "")
+        if record.path is not None:
+            typer.echo(f"  For the entire decision refer to: {_rel(store, record.path)}")
+        if full or record.path is None:
+            for line in record.body.splitlines():
+                if not line.startswith("# "):
+                    typer.echo(f"  {line}" if line else "")
         left = len(decisions) - n + 1
         if left > 1:  # a long plan can leave a pile of them (hands-on test, ADR-20261014-8a57)
             key = _choice(f"[a]ccept  [r]eject  [x] reject this and the {left - 1} after it  [s]kip  [q]uit",
@@ -359,7 +378,7 @@ def _review_dead_ends(store: Store, dead_ends: list[DeadEnd], tally: Tally, seen
 
 
 def _review_requests(
-    store: Store, cfg: Config, reqs: list[requests.SupersedeRequest], config_ok: bool, tally: Tally
+    store: Store, cfg: Config, reqs: list[requests.SupersedeRequest], config_ok: bool, tally: Tally, full: bool = False
 ) -> None:
     """A supersede request and its replacement are one decision (dogfooding #10, ADR-20261013-7c2e):
     approving locks the replacement first and retires the old rule only then, so stopping at any
@@ -372,11 +391,11 @@ def _review_requests(
         where = f"Supersede request {n} of {len(reqs)}"
         rep = _replacement(store, req)
         swap = rep is not None and rep.status == InvStatus.PROPOSED
-        show_invariant(store, inv, f"{where}: the rule that would stop running")
+        show_invariant(store, inv, f"{where}: the rule that would stop running", full)
         typer.echo(f"\n  Requested: {req.reason} ({req.requested_at})")
         if swap:
             assert rep is not None
-            show_invariant(store, rep, f"{where}: its replacement")
+            show_invariant(store, rep, f"{where}: its replacement", full)
             typer.echo("")
             if typer.confirm("Run the replacement now to check it fails without your change?", default=True):
                 _show_red_green(redgreen.check(store, cfg, rep))
@@ -445,11 +464,13 @@ def _show_red_green(result: redgreen.RedGreen) -> None:
         typer.echo(f"  {result.hint()}")
 
 
-def _review_proposals(store: Store, cfg: Config, proposals: list[Invariant], config_ok: bool, tally: Tally) -> None:
+def _review_proposals(
+    store: Store, cfg: Config, proposals: list[Invariant], config_ok: bool, tally: Tally, full: bool = False
+) -> None:
     if proposals:
         typer.echo("\n== Proposed rules")
     for n, inv in enumerate(proposals, 1):
-        show_invariant(store, inv, f"Proposed rule {n} of {len(proposals)}")
+        show_invariant(store, inv, f"Proposed rule {n} of {len(proposals)}", full)
         typer.echo("")
         if typer.confirm("Run it now to check it fails without your change?", default=True):
             _show_red_green(redgreen.check(store, cfg, inv))

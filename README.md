@@ -101,7 +101,7 @@ The guard that matters for a team is **CI**: it runs every approved rule on each
 
 - **Rules are tests.** Each rule is a plain sentence plus a focused test, stored in `.seamspec/` and committed with your code. Approving one locks it by hash, so an agent can't quietly edit, skip or empty it.
 - **Captured, then approved.** The agent proposes rules from what you say and from what it builds, and logs approaches that failed ("dead ends"). Nothing is enforced until you approve it.
-  - `seamspec review` shows each test in full, and checks that it **fails without the change**.
+  - `seamspec review` shows each rule as a short card with what its test checks (the whole test is one file away, or `--full`), and checks that it **fails without the change**.
   - `/seamspec:explain` has a separate, read-only reviewer agent explain each item in plain words before you decide.
 - **Enforced in three places:**
   - **when the agent finishes a task** (a hook in your editor);

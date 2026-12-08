@@ -69,11 +69,12 @@ def test_human_commands_refuse_without_a_terminal(in_repo: Path) -> None:
     assert Store(in_repo).get(inv_id).status == InvStatus.PROPOSED
 
 
-def test_approve_shows_the_test_and_needs_a_yes(in_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_approve_shows_the_card_and_needs_a_yes(in_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE", "1")
     inv_id = cli_propose()["id"]
     declined = runner.invoke(app, ["approve", inv_id], input="n\n")
-    assert declined.exit_code == 1 and "| def test_cap():" in declined.output
+    assert declined.exit_code == 1 and "For entire test script refer to:" in declined.output
+    assert "assert backoff_delay(100) <= 30" in declined.output  # the checks, not the whole test
     assert Store(in_repo).get(inv_id).status == InvStatus.PROPOSED
     accepted = runner.invoke(app, ["approve", inv_id], input="y\n")
     assert accepted.exit_code == 0, accepted.output

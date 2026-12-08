@@ -64,6 +64,6 @@ For each item, in the order `review_material` gives them (oldest first if you fo
   record doesn't show, or leaves out what someone would need to apply it; "can't tell" otherwise.
 
 After the items, add one line: "This is an explanation, not a decision. Decide in `seamspec review`,
-which shows the full test and can check that it fails without the change."
+which lists what each test checks and can check that it fails without the change."
 
 Write plainly and briefly. No jargon without a short explanation. No praise.
