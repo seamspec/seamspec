@@ -211,6 +211,12 @@ def _braindump(root: Path, report: InitReport) -> None:
     report.add(path, "created (git-ignored)")
 
 
+def _ours(path: str | None) -> bool:
+    """Whether the hook at `path` was written by SeamSpec (for any folder)."""
+    hook = Path(path) if path else None
+    return hook is not None and hook.is_file() and git_hooks.hook_folder(hook.read_text("utf-8", "replace")) is not None
+
+
 def init(
     root: Path,
     mode: Mode | None = None,
@@ -291,6 +297,6 @@ def init(
         report.hook = git_hooks.install_pre_commit(root)
     elif cfg.mode == "advisory":  # advisory never runs tests automatically: remove SeamSpec's own hook
         removed = git_hooks.uninstall_pre_commit(root)
-        if removed.status == "removed":
-            report.hook = removed
+        if removed.status == "removed" or (removed.status == "manual" and _ours(removed.path)):
+            report.hook = removed  # removed, or another folder's SeamSpec hook left in place
     return report

@@ -310,3 +310,120 @@ def test_lowering_through_the_api_never_needs_consent(tmp_path: Path) -> None:
     report = scaffold.init(tmp_path, mode="enforced", auto_run=False)
     assert load_config(tmp_path).mode == "enforced"
     assert dict(report.actions)[".seamspec/config.toml"] == "updated (mode: strict → enforced)"
+
+
+# --- one commit hook per repository (ADR-20261208-8c3d) -------------------------------------------------
+
+
+def _two_services(tmp_path: Path) -> tuple[Path, Path]:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    api, web = tmp_path / "services/api", tmp_path / "services/web"
+    for folder in (api, web):
+        folder.mkdir(parents=True)
+        (folder / "pyproject.toml").write_text("")
+    return api, web
+
+
+def test_init_never_replaces_the_hook_another_folder_relies_on(tmp_path: Path) -> None:
+    from seamspec.core import doctor
+    from seamspec.installers import git_hooks
+
+    api, web = _two_services(tmp_path)
+    scaffold.init(api, auto_run=True)
+    hook = tmp_path / ".git/hooks/pre-commit"
+    before = hook.read_text()
+    assert git_hooks.hook_folder(before) == "services/api"
+    report = scaffold.init(web, auto_run=True)
+    assert hook.read_text() == before  # api's rules are still checked at commit
+    assert report.hook is not None and report.hook.status == "manual"
+    assert "already runs SeamSpec for `services/api`" in report.hook.message
+    assert "the rules here are not checked at commit" in report.hook.message
+    warned = [f.message for f in doctor.run(web).findings if f.check == "pre-commit hook"]
+    assert warned and "runs SeamSpec for `services/api`, not this folder" in warned[0]
+    assert not [f for f in doctor.run(api).findings if f.check == "pre-commit hook"]
+
+
+def test_advisory_in_one_folder_leaves_another_folders_hook(tmp_path: Path) -> None:
+    from seamspec.core import doctor
+
+    api, web = _two_services(tmp_path)
+    scaffold.init(api, auto_run=True)
+    hook = tmp_path / ".git/hooks/pre-commit"
+    before = hook.read_text()
+    scaffold.init(web, auto_run=True)
+    report = scaffold.init(web, mode="advisory")
+    assert hook.read_text() == before
+    assert report.hook is not None and report.hook.status == "manual"
+    assert not [f for f in doctor.run(web).findings if f.check == "pre-commit hook"]  # advisory: nothing to check
+
+
+def test_the_root_and_a_subfolder_are_different_folders(tmp_path: Path) -> None:
+    from seamspec.installers import git_hooks
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "pyproject.toml").write_text("")
+    scaffold.init(tmp_path, auto_run=True)
+    assert git_hooks.hook_folder((tmp_path / ".git/hooks/pre-commit").read_text()) == ""
+    sub = tmp_path / "tools"
+    sub.mkdir()
+    (sub / "pyproject.toml").write_text("")
+    report = scaffold.init(sub, auto_run=True)
+    assert report.hook is not None and "already runs SeamSpec for the repository root" in report.hook.message
+    assert git_hooks.hook_folder("#!/bin/sh\necho mine\n") is None
+
+
+def test_advisory_in_a_subfolder_names_the_root_hook_it_leaves(tmp_path: Path) -> None:
+    """Gemini review R13-F02: a hook for the repository root was named `?`."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "pyproject.toml").write_text("")
+    scaffold.init(tmp_path, auto_run=True)
+    sub = tmp_path / "tools"
+    sub.mkdir()
+    (sub / "pyproject.toml").write_text("")
+    report = scaffold.init(sub, mode="advisory")
+    assert report.hook is not None and report.hook.status == "manual"
+    assert "runs SeamSpec for the repository root, not this folder" in report.hook.message
+    assert (tmp_path / ".git/hooks/pre-commit").is_file()
+
+
+def _git(cwd: Path, *args: str) -> None:
+    ident = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", *ident, *args], cwd=cwd, check=True, capture_output=True)
+
+
+def test_advisory_in_one_worktree_keeps_the_hook_the_other_relies_on(tmp_path: Path) -> None:
+    """Gemini review R13-F03: every worktree of a repository shares one hooks folder."""
+    from seamspec.core import doctor
+
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "-q")
+    (main / "pyproject.toml").write_text("")
+    scaffold.init(main, auto_run=True)
+    _git(main, "add", "-A")
+    _git(main, "commit", "-q", "--no-verify", "-m", "set up")
+    other = tmp_path / "other"
+    _git(main, "worktree", "add", "-q", str(other))
+    hook = main / ".git/hooks/pre-commit"
+    report = scaffold.init(other, mode="advisory")
+    assert hook.is_file()  # main is still enforced: its commits keep their check
+    assert report.hook is not None and report.hook.status == "manual"
+    assert f"the worktree at {main.resolve()} still relies on it" in report.hook.message
+    assert not [f for f in doctor.run(other).findings if f.check == "pre-commit hook"]
+    scaffold.init(main, mode="advisory")  # now no worktree needs it
+    assert not hook.exists()
+
+
+def test_advisory_keeps_a_hooks_folder_outside_the_repository(tmp_path: Path) -> None:
+    """Gemini review R13-F03: a core.hooksPath outside the repository may serve other repositories."""
+    repo, shared = tmp_path / "repo", tmp_path / "shared-hooks"
+    repo.mkdir()
+    shared.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "core.hooksPath", str(shared))
+    (repo / "pyproject.toml").write_text("")
+    scaffold.init(repo, auto_run=True)
+    assert (shared / "pre-commit").is_file()
+    report = scaffold.init(repo, mode="advisory")
+    assert (shared / "pre-commit").is_file()
+    assert report.hook is not None and "is outside this repository (core.hooksPath)" in report.hook.message

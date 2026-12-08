@@ -2,16 +2,21 @@
 
 Writes `pre-commit` into the repo's hooks directory (respecting `core.hooksPath` and worktrees).
 Never overwrites a hook it didn't write: with an existing hook, or a hook manager (pre-commit,
-Husky, Lefthook), it prints the line to add instead.
+Husky, Lefthook), it prints the line to add instead. A repository has one pre-commit hook, so it also
+never replaces or removes SeamSpec's own hook when that hook runs SeamSpec for another folder of the
+repository (ADR-20261208-8c3d): that would quietly stop the other folder's rules being checked.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+from ..core.config import load_config
 
 MARKER = "# Installed by seamspec init."
 GATE = "seamspec verify --all --gate"
@@ -71,6 +76,70 @@ def render_hook(prefix: str) -> str:
     )
 
 
+_CD = re.compile(r'^cd "\$\(git rev-parse --show-toplevel\)/(.*)" \|\| exit 1$', re.MULTILINE)
+
+
+def hook_folder(text: str) -> str | None:
+    """The folder (relative to the repository's top, "" for the top) a SeamSpec hook runs SeamSpec
+    in; None when SeamSpec didn't write the hook."""
+    if MARKER not in text:
+        return None
+    found = _CD.search(text)
+    return found.group(1) if found else ""
+
+
+def where(folder: str) -> str:
+    return f"`{folder}`" if folder else "the repository root"
+
+
+def _other_folder(path: Path, prefix: str) -> str | None:
+    """The other folder a SeamSpec hook at `path` runs SeamSpec for, or None (no hook, not ours, this one)."""
+    if not path.is_file():
+        return None
+    folder = hook_folder(path.read_text(encoding="utf-8", errors="replace"))
+    return folder if folder is not None and folder != prefix else None
+
+
+def _absolute(root: Path, path: str) -> Path:
+    return (Path(path) if os.path.isabs(path) else root / path).resolve()
+
+
+def _relies_on_it(folder: Path) -> bool:
+    """Whether a SeamSpec project in `folder` needs the commit check: set up and not advisory. A config
+    that can't be read counts as needing it, so a broken file never costs another folder its check."""
+    if not (folder / ".seamspec" / "config.toml").is_file():
+        return False
+    try:
+        return load_config(folder).mode != "advisory"
+    except Exception:  # noqa: BLE001 - any unreadable config: keep the hook
+        return True
+
+
+def shared_with(root: Path, prefix: str) -> str | None:
+    """Why another checkout may rely on this repository's pre-commit hook for the same folder, or None
+    (ADR-20261208-8c3d, Gemini review R13-F03): every worktree of a repository shares one hooks folder,
+    and a `core.hooksPath` outside the repository can be shared by other repositories."""
+    top = _git(root, "rev-parse", "--show-toplevel")
+    common = _git(root, "rev-parse", "--git-common-dir")
+    hooks = _git(root, "rev-parse", "--git-path", "hooks")
+    if top is None or common is None or hooks is None:
+        return "git couldn't say where this repository's hooks are"
+    here, hooks_dir = Path(top).resolve(), _absolute(root, hooks)
+    if not (hooks_dir.is_relative_to(_absolute(root, common)) or hooks_dir.is_relative_to(here)):
+        return f"its hooks folder ({hooks_dir}) is outside this repository (core.hooksPath); others may use it"
+    for line in (_git(root, "worktree", "list", "--porcelain") or "").splitlines():
+        other = Path(line.removeprefix("worktree ")).resolve() if line.startswith("worktree ") else None
+        if other is not None and other != here and _relies_on_it(other / prefix):
+            return f"the worktree at {other} still relies on it"
+    return None
+
+
+ONE_PER_REPO = (
+    "A repository has one commit check, and SeamSpec supports one SeamSpec project per repository for now: "
+    "put one .seamspec/ at the repository root and scope each rule to its folder (e.g. `services/web/**`)."
+)
+
+
 def _manager(top: Path) -> str | None:
     if (top / ".pre-commit-config.yaml").is_file():
         return "pre-commit"
@@ -97,6 +166,14 @@ def install_pre_commit(root: Path) -> HookResult:
     hooks_dir = (root / hooks) if not os.path.isabs(hooks) else Path(hooks)
     path = hooks_dir / "pre-commit"
     text = render_hook(prefix.rstrip("/"))
+    other = _other_folder(path, prefix.rstrip("/"))
+    if other is not None:
+        return HookResult(
+            "manual",
+            str(path),
+            f"this repository's commit check already runs SeamSpec for {where(other)}, so it was left as is: "
+            f"the rules here are not checked at commit. {ONE_PER_REPO}",
+        )
     if path.exists():
         old = path.read_text(encoding="utf-8", errors="replace")
         if MARKER not in old:
@@ -120,7 +197,16 @@ def uninstall_pre_commit(root: Path) -> HookResult:
     path = ((root / hooks) if not os.path.isabs(hooks) else Path(hooks)) / "pre-commit"
     if not path.is_file():
         return HookResult("absent")
+    prefix = _git(root, "rev-parse", "--show-prefix")
+    if prefix is None:
+        return HookResult("manual", str(path), f"{path} was left as is: git couldn't say which folder this is.")
+    other = _other_folder(path, prefix.rstrip("/"))
+    if other is not None:
+        return HookResult("manual", str(path), f"{path} runs SeamSpec for {where(other)}, not this folder; left as is.")
     if MARKER not in path.read_text(encoding="utf-8", errors="replace"):
         return HookResult("manual", str(path), f"{path} wasn't written by SeamSpec; left as is.")
+    shared = shared_with(root, prefix.rstrip("/"))
+    if shared is not None:
+        return HookResult("manual", str(path), f"{path} was left as is: {shared}.")
     path.unlink()
     return HookResult("removed", str(path))

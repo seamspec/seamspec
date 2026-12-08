@@ -113,3 +113,4 @@ Same as SeamSpec's own ADRs (SPEC §10.3), so these can move into `.seamspec/adr
 | [ADR-20261107-dbf9](ADR-20261107-dbf9-v0-1-1-then-the-v0-2-0-order.md) | 0.1.1 ships the dogfooding fixes; the order of work for 0.2.0 | ACCEPTED |
 | [ADR-20261119-6b2e](ADR-20261119-6b2e-plugin-install-on-older-claude-code.md) | The plugin installs on Claude Code versions without --json, and doctor reports a failed install | ACCEPTED |
 | [ADR-20261208-5b2e](ADR-20261208-5b2e-review-shows-a-card-not-the-whole-test.md) | seamspec review shows a card and the test's checks, not the whole test | ACCEPTED |
+| [ADR-20261208-8c3d](ADR-20261208-8c3d-one-commit-check-per-repository.md) | init never replaces or removes the commit check another folder relies on | ACCEPTED |
