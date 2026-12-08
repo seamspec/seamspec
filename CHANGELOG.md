@@ -9,6 +9,7 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 
 ### Fixed
 - **`seamspec init` in a second folder no longer takes over the commit check.** A git repository has one pre-commit hook. In a repository with a `.seamspec/` in two folders (for example `services/web` and `services/api`), `init` in the second folder replaced the first folder's hook, so the first folder's rules were no longer checked at commit, and switching a folder to advisory deleted it. Switching to advisory in one git worktree also deleted the hook every other worktree of the repository shares. `init` now leaves another folder's hook as it is and says the rules in this folder aren't checked at commit, and advisory mode keeps a hook another worktree still uses. `seamspec doctor` warns the same. SeamSpec supports one `.seamspec/` per repository for now: put it at the repository root and scope each rule to its folder (e.g. `services/web/**`). Full monorepo support is planned for 0.2.
+- **`seamspec init` says when it adds the `BRAINDUMP.md` line to `.gitignore`.** It printed `unchanged .gitignore`, then added the line.
 
 ## [0.1.2] - 2026-11-21
 

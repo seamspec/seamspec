@@ -207,7 +207,11 @@ def _braindump(root: Path, report: InitReport) -> None:
         report.add(path, "skipped (its name has a line break, which .gitignore can't hold)")
         return
     atomic_write(where, _template("BRAINDUMP.md"))
-    merge_gitignore(root, tuple(patterns), header="SeamSpec: your personal scratchpad (remove this line to share it)")
+    ignored = merge_gitignore(
+        root, tuple(patterns), header="SeamSpec: your personal scratchpad (remove this line to share it)"
+    )
+    if ignored != "unchanged":  # `.gitignore` was reported before this line was added: say it changed
+        report.actions = [(p, ignored if p == ".gitignore" and w == "unchanged" else w) for p, w in report.actions]
     report.add(path, "created (git-ignored)")
 
 

@@ -104,11 +104,20 @@ def _absolute(root: Path, path: str) -> Path:
     return (Path(path) if os.path.isabs(path) else root / path).resolve()
 
 
-def _relies_on_it(folder: Path) -> bool:
-    """Whether a SeamSpec project in `folder` needs the commit check: set up and not advisory. A config
-    that can't be read counts as needing it, so a broken file never costs another folder its check."""
-    if not (folder / ".seamspec" / "config.toml").is_file():
+def _relies_on_it(worktree: Path, prefix: str) -> bool:
+    """Whether the SeamSpec project in `prefix` of another worktree needs the commit check: set up and
+    not advisory. Whatever can't be read counts as needing it, so a broken file never costs another
+    worktree its check. A config deleted on disk but still in that worktree's HEAD counts too: the hook
+    blocks committing that deletion (§16.4; Copilot, PR #126)."""
+    if not worktree.is_dir():  # a worktree git still lists but whose folder is gone can't commit
         return False
+    folder = worktree / prefix
+    if not (folder / ".seamspec" / "config.toml").is_file():
+        if _git(worktree, "rev-parse", "--verify", "-q", "HEAD") is None:
+            return False  # nothing committed yet, so nothing for the hook to protect
+        rel = f"{prefix}/.seamspec/config.toml" if prefix else ".seamspec/config.toml"
+        in_head = _git(worktree, "ls-tree", "--name-only", "HEAD", "--", rel)
+        return in_head is None or bool(in_head)
     try:
         return load_config(folder).mode != "advisory"
     except Exception:  # noqa: BLE001 - any unreadable config: keep the hook
@@ -127,9 +136,13 @@ def shared_with(root: Path, prefix: str) -> str | None:
     here, hooks_dir = Path(top).resolve(), _absolute(root, hooks)
     if not (hooks_dir.is_relative_to(_absolute(root, common)) or hooks_dir.is_relative_to(here)):
         return f"its hooks folder ({hooks_dir}) is outside this repository (core.hooksPath); others may use it"
-    for line in (_git(root, "worktree", "list", "--porcelain") or "").splitlines():
-        other = Path(line.removeprefix("worktree ")).resolve() if line.startswith("worktree ") else None
-        if other is not None and other != here and _relies_on_it(other / prefix):
+    # -z: paths as they are, never quoted or escaped (Copilot, PR #126)
+    listing = _git(root, "worktree", "list", "--porcelain", "-z")
+    if listing is None:
+        return "git couldn't list this repository's worktrees"
+    for field_ in listing.split("\0"):
+        other = Path(field_.removeprefix("worktree ")).resolve() if field_.startswith("worktree ") else None
+        if other is not None and other != here and _relies_on_it(other, prefix):
             return f"the worktree at {other} still relies on it"
     return None
 

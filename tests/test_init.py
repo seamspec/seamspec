@@ -427,3 +427,55 @@ def test_advisory_keeps_a_hooks_folder_outside_the_repository(tmp_path: Path) ->
     report = scaffold.init(repo, mode="advisory")
     assert (shared / "pre-commit").is_file()
     assert report.hook is not None and "is outside this repository (core.hooksPath)" in report.hook.message
+
+
+def test_init_reports_the_gitignore_line_it_adds_for_braindump(tmp_path: Path) -> None:
+    """`init` printed "unchanged .gitignore" and then added the BRAINDUMP.md line to it."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "pyproject.toml").write_text("")
+    (tmp_path / ".gitignore").write_text("".join(f"{line}\n" for line in scaffold.GITIGNORE_LINES))
+    report = scaffold.init(tmp_path)
+    assert "BRAINDUMP.md" in (tmp_path / ".gitignore").read_text()
+    assert (".gitignore", "updated") in report.actions and (".gitignore", "unchanged") not in report.actions
+    again = scaffold.init(tmp_path)
+    assert (".gitignore", "unchanged") in again.actions  # nothing added the second time
+
+
+def _main_and_worktree(tmp_path: Path, name: str = "other") -> tuple[Path, Path]:
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "-q")
+    (main / "pyproject.toml").write_text("")
+    scaffold.init(main, auto_run=True)
+    _git(main, "add", "-A")
+    _git(main, "commit", "-q", "--no-verify", "-m", "set up")
+    other = tmp_path / name
+    _git(main, "worktree", "add", "-q", "-b", "other", str(other))
+    return main, other
+
+
+def test_a_config_deleted_on_disk_but_committed_still_needs_the_hook(tmp_path: Path) -> None:
+    """Copilot, PR #126: the hook blocks committing that deletion, so the worktree still relies on it."""
+    main, other = _main_and_worktree(tmp_path)
+    (other / ".seamspec/config.toml").unlink()
+    report = scaffold.init(main, mode="advisory")
+    assert (main / ".git/hooks/pre-commit").is_file()
+    assert report.hook is not None and f"the worktree at {other.resolve()} still relies on it" in report.hook.message
+
+
+def test_a_worktree_path_with_a_line_break_is_read_as_it_is(tmp_path: Path) -> None:
+    """Copilot, PR #126: line-based porcelain output can't hold such a path; `-z` output can."""
+    main, other = _main_and_worktree(tmp_path, name="odd\nname")
+    report = scaffold.init(main, mode="advisory")
+    assert (main / ".git/hooks/pre-commit").is_file()
+    assert report.hook is not None and "odd\nname" in report.hook.message
+
+
+def test_the_hook_stays_when_git_cannot_list_the_worktrees(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Copilot, PR #126: a failed `git worktree list` is not "no other worktree"."""
+    from seamspec.installers import git_hooks
+
+    main, _ = _main_and_worktree(tmp_path)
+    real = git_hooks._git
+    monkeypatch.setattr(git_hooks, "_git", lambda root, *args: None if args[:1] == ("worktree",) else real(root, *args))
+    assert git_hooks.shared_with(main, "") == "git couldn't list this repository's worktrees"
