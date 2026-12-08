@@ -463,12 +463,14 @@ def test_a_config_deleted_on_disk_but_committed_still_needs_the_hook(tmp_path: P
     assert report.hook is not None and f"the worktree at {other.resolve()} still relies on it" in report.hook.message
 
 
-def test_a_worktree_path_with_a_line_break_is_read_as_it_is(tmp_path: Path) -> None:
-    """Copilot, PR #126: line-based porcelain output can't hold such a path; `-z` output can."""
-    main, other = _main_and_worktree(tmp_path, name="odd\nname")
+@pytest.mark.parametrize("name", ["odd\nname", "odd\rname"])
+def test_a_worktree_path_with_a_line_break_is_read_as_it_is(tmp_path: Path, name: str) -> None:
+    """Copilot, PR #126: line-based porcelain output can't hold such a path, and text mode turns `\r`
+    into `\n`; bytes with `-z` keep it."""
+    main, other = _main_and_worktree(tmp_path, name=name)
     report = scaffold.init(main, mode="advisory")
     assert (main / ".git/hooks/pre-commit").is_file()
-    assert report.hook is not None and "odd\nname" in report.hook.message
+    assert report.hook is not None and name in report.hook.message
 
 
 def test_the_hook_stays_when_git_cannot_list_the_worktrees(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -476,8 +478,7 @@ def test_the_hook_stays_when_git_cannot_list_the_worktrees(tmp_path: Path, monke
     from seamspec.installers import git_hooks
 
     main, _ = _main_and_worktree(tmp_path)
-    real = git_hooks._git
-    monkeypatch.setattr(git_hooks, "_git", lambda root, *args: None if args[:1] == ("worktree",) else real(root, *args))
+    monkeypatch.setattr(git_hooks, "_worktrees", lambda root: None)
     assert git_hooks.shared_with(main, "") == "git couldn't list this repository's worktrees"
 
 

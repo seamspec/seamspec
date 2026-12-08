@@ -125,6 +125,21 @@ def _relies_on_it(worktree: Path, prefix: str) -> bool:
         return True
 
 
+def _worktrees(root: Path) -> list[Path] | None:
+    """Every worktree of the repository, or None if git can't list them. Read as bytes with `-z`, so a
+    path keeps every character, a line break or carriage return included (Copilot, PR #126)."""
+    try:
+        out = subprocess.run(
+            ["git", "worktree", "list", "--porcelain", "-z"], cwd=root, capture_output=True, timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    prefix = b"worktree "
+    return [Path(os.fsdecode(f.removeprefix(prefix))) for f in out.stdout.split(b"\0") if f.startswith(prefix)]
+
+
 def shared_with(root: Path, prefix: str) -> str | None:
     """Why another checkout may rely on this repository's pre-commit hook for the same folder, or None
     (ADR-20261208-8c3d, Gemini review R13-F03): every worktree of a repository shares one hooks folder,
@@ -137,13 +152,11 @@ def shared_with(root: Path, prefix: str) -> str | None:
     here, hooks_dir = Path(top).resolve(), _absolute(root, hooks)
     if not (hooks_dir.is_relative_to(_absolute(root, common)) or hooks_dir.is_relative_to(here)):
         return f"its hooks folder ({hooks_dir}) is outside this repository (core.hooksPath); others may use it"
-    # -z: paths as they are, never quoted or escaped (Copilot, PR #126)
-    listing = _git(root, "worktree", "list", "--porcelain", "-z")
-    if listing is None:
+    worktrees = _worktrees(root)
+    if worktrees is None:
         return "git couldn't list this repository's worktrees"
-    for field_ in listing.split("\0"):
-        other = Path(field_.removeprefix("worktree ")).resolve() if field_.startswith("worktree ") else None
-        if other is not None and other != here and _relies_on_it(other, prefix):
+    for other in (w.resolve() for w in worktrees):
+        if other != here and _relies_on_it(other, prefix):
             return f"the worktree at {other} still relies on it"
     return None
 
