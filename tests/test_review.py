@@ -779,6 +779,12 @@ def test_what_counts_as_a_check(code: str, checks: list[tuple[int, str]], warnin
         ("vitest", "const r = await fetch('https://example.com');\nexpect(r.ok).toBe(true);\n", "it uses fetch"),
         ("vitest", "const c = await import('node:child_process');\nexpect(c).toBeTruthy()\n", "it uses child_process"),
         ("vitest", "import dns from 'node:dns/promises';\nexpect(dns).toBeTruthy();\n", "it uses dns"),
+        ("pytest", "import os as o\n\ndef test_x():\n    assert o.system('true') == 0\n", "it uses os.system"),
+        ("vitest", "const c = require ('node:child_process');\nexpect(c).toBeTruthy();\n", "it uses child_process"),
+        ("vitest", "const c = await import(`node:child_process`);\nexpect(c).toBeTruthy();\n", "it uses child_process"),
+        ("vitest", "const c = await import(name);\nexpect(c).toBeTruthy();\n", "it uses a dynamic import"),
+        ("vitest", "const c = require(`./${name}`);\nexpect(c).toBeTruthy();\n", "it uses a dynamic import"),
+        ("vitest", "const h = require('./helpers');\nexpect(vi.importActual).toBeTruthy();\n", ""),
         ("vitest", "const ws = new WebSocket('ws://x');\nexpect(ws).toBeTruthy();\n", "it uses WebSocket"),
         ("vitest", "import { prefetch } from './a';\nexpect(client.fetch(prefetch())).toBe(1);\n", ""),  # not global
     ],

@@ -39,8 +39,11 @@ PY_OUTSIDE = {
 # `os` functions that run another program (`os.system(...)`, `from os import popen`).
 _PY_OS_RUN = ("system", "popen", "exec", "spawn", "posix_spawn", "fork")
 JS_OUTSIDE = {"child_process", "http", "http2", "https", "net", "tls", "dns", "dgram", "node-fetch", "axios", "undici"}
-# `from 'x'`, `require('x')`, `import 'x'` and dynamic `import('x')`.
-_JS_IMPORT = re.compile(r"""(?:from\s+|require\(\s*|import\s*\(?\s*)['"](?:node:)?([\w@/.-]+)['"]""")
+# `from 'x'`, `require('x')`, `import 'x'` and dynamic `import('x')`, with any quote, backticks included.
+_JS_IMPORT = re.compile(r"""(?:from\s+|require\s*\(\s*|import\s*\(?\s*)['"`](?:node:)?([\w@/.-]+)['"`]""")
+# A dynamic `import(…)` or `require(…)` whose target isn't a plain string (a variable, `${…}`): it can't be
+# read, so it counts as reaching outside (Copilot, PR #125).
+_JS_DYNAMIC = re.compile(r"""(?<![\w.$])(?:import|require)\s*\(\s*(?!['"`](?:node:)?[\w@/.-]+['"`]\s*[,)])""")
 # Built-in globals that reach the network without an import (Node 18+).
 _JS_GLOBALS = {"fetch": re.compile(r"(?<![\w.$])fetch\s*\("), "WebSocket": re.compile(r"\bnew\s+WebSocket\b")}
 
@@ -102,6 +105,10 @@ def _python(code: str, view: TestView) -> None:
         return
     found: dict[int, str] = {}
     outside: set[str] = set()
+    os_names = {"os"}  # names bound to the os module: `import os as x` too (Copilot, PR #125)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            os_names |= {a.asname for a in node.names if a.name == "os" and a.asname}
     for node in ast.walk(tree):
         if isinstance(node, ast.Assert):
             found[node.lineno] = _one_line(ast.get_source_segment(code, node) or "assert …")
@@ -129,7 +136,7 @@ def _python(code: str, view: TestView) -> None:
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "os"
+            and node.func.value.id in os_names
             and node.func.attr.startswith(_PY_OS_RUN)
         ):
             outside.add(f"os.{node.func.attr}")
@@ -142,6 +149,8 @@ def _javascript(code: str, view: TestView) -> None:
     view.checks = [Check(i, _one_line(line)) for i, line in enumerate(view.lines, 1) if "expect(" in line]
     names = (m.group(1) for m in _JS_IMPORT.finditer(code))  # `dns/promises` is `dns`; `@scope/x` stays whole
     used = {n if n.startswith("@") else n.split("/")[0] for n in names} & JS_OUTSIDE
+    if _JS_DYNAMIC.search(code):
+        used.add("a dynamic import")
     _outside_warning(view, used | {name for name, pattern in _JS_GLOBALS.items() if pattern.search(code)})
 
 
