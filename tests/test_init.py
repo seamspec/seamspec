@@ -479,3 +479,12 @@ def test_the_hook_stays_when_git_cannot_list_the_worktrees(tmp_path: Path, monke
     real = git_hooks._git
     monkeypatch.setattr(git_hooks, "_git", lambda root, *args: None if args[:1] == ("worktree",) else real(root, *args))
     assert git_hooks.shared_with(main, "") == "git couldn't list this repository's worktrees"
+
+
+def test_a_folder_name_with_a_line_break_is_read_from_the_hook() -> None:
+    """Copilot, PR #126: it read as the repository root, so init at the root could replace it."""
+    from seamspec.installers import git_hooks
+
+    assert git_hooks.hook_folder(git_hooks.render_hook("services/odd\nname")) == "services/odd\nname"
+    assert git_hooks.hook_folder(git_hooks.render_hook("services/api")) == "services/api"
+    assert git_hooks.hook_folder(git_hooks.render_hook("")) == ""

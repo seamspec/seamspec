@@ -76,7 +76,8 @@ def render_hook(prefix: str) -> str:
     )
 
 
-_CD = re.compile(r'^cd "\$\(git rev-parse --show-toplevel\)/(.*)" \|\| exit 1$', re.MULTILINE)
+# DOTALL: a folder name may hold a line break, and render_hook writes it as it is (Copilot, PR #126).
+_CD = re.compile(r'^cd "\$\(git rev-parse --show-toplevel\)/(.*?)" \|\| exit 1$', re.MULTILINE | re.DOTALL)
 
 
 def hook_folder(text: str) -> str | None:
