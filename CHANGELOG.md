@@ -4,6 +4,15 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-08
+
+A shorter review screen, and the commit check stays with the folder that set it up.
+
+### Upgrading
+- `uv tool upgrade seamspec` (or `uv tool install seamspec@latest` if you installed a pinned version), then rerun `seamspec init` in each project (add `--hosts …` if you use Cursor, VS Code or Antigravity). It offers to move the Claude Code plugin to 0.1.3, whose reviewer agent knows about the new card. Restart Claude Code, or run `/reload-plugins`.
+- If you added the CI workflow, change `seamspec==0.1.2` to `seamspec==0.1.3` in `.github/workflows/seamspec.yml`: `init` keeps an existing workflow as it is.
+- `seamspec review` no longer prints each test in full. Add `--full` (also on `approve` and `supersede`) for the old screen.
+
 ### Changed
 - **`seamspec review` shows a short card for each rule instead of the whole test.** Each rule shows its title, rule, where it applies and why, then `Test: <n> lines · <n> checks`, *"For entire test script refer to: <path>"*, any warnings, and the lines the test checks. A test that uses the network or runs other programs, or one whose checks SeamSpec can't list, is still printed in full (the heading says why), and `seamspec review --full` (also on `approve` and `supersede`) prints every test as before. Proposed decisions point to their file the same way; `--full` prints the text.
 
@@ -79,6 +88,7 @@ The first release.
 - Tested on Linux and macOS, Python 3.11 to 3.14. Windows isn't tested.
 - An upgrade doesn't yet move the Claude Code plugin to the new version's tag; that comes before 0.1.1.
 
+[0.1.3]: https://github.com/seamspec/seamspec/releases/tag/v0.1.3
 [0.1.2]: https://github.com/seamspec/seamspec/releases/tag/v0.1.2
 [0.1.1]: https://github.com/seamspec/seamspec/releases/tag/v0.1.1
 [0.1.0]: https://github.com/seamspec/seamspec/releases/tag/v0.1.0
