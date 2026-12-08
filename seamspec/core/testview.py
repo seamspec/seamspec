@@ -43,7 +43,7 @@ JS_OUTSIDE = {"child_process", "http", "http2", "https", "net", "tls", "dns", "d
 _JS_IMPORT = re.compile(r"""(?:from\s+|require\s*\(\s*|import\s*\(?\s*)['"`](?:node:)?([\w@/.-]+)['"`]""")
 # A dynamic `import(…)` or `require(…)` whose target isn't a plain string (a variable, `${…}`): it can't be
 # read, so it counts as reaching outside (Copilot, PR #125).
-_JS_DYNAMIC = re.compile(r"""(?<![\w.$])(?:import|require)\s*\(\s*(?!['"`](?:node:)?[\w@/.-]+['"`]\s*[,)])""")
+_JS_DYNAMIC = re.compile(r"""(?<![\w.$])(?:import|require)\s*\((?!\s*['"`](?:node:)?[\w@/.-]+['"`]\s*[,)])""")
 # Built-in globals that reach the network without an import (Node 18+).
 _JS_GLOBALS = {"fetch": re.compile(r"(?<![\w.$])fetch\s*\("), "WebSocket": re.compile(r"\bnew\s+WebSocket\b")}
 
