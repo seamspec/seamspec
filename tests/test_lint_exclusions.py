@@ -8,16 +8,20 @@ tests, which SeamSpec then refuses as tampering. The real tools run at the end o
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
 
+import pathspec
 import pytest
 from typer.testing import CliRunner
 
+from seamspec import cli
 from seamspec.cli import app
 from seamspec.core import doctor
+from seamspec.core.config import RunnerCfg
 from seamspec.installers import lint_exclusions as le
 
 runner = CliRunner()
@@ -357,22 +361,24 @@ def test_the_real_tools_skip_seamspec_after_init(tmp_path: Path) -> None:
             "src/app.py": "import os,sys\n",
         },
     )
-    commands = [
-        [tool("ruff"), "format", "."],
-        [tool("ruff"), "check", "."],
-        [tool("black"), "."],
-        [tool("isort"), "."],
-        [tool("flake8"), "."],
-        [tool("pylint"), "--recursive=y", "."],
-    ]
-    before = [subprocess.run(c, cwd=root, capture_output=True, text=True) for c in commands[1:2] + commands[4:]]
-    assert all(".seamspec/" in r.stdout + r.stderr for r in before)  # without the exclusions, they reach it
-    run(root)
-    for command in commands:
+    formatters = [[tool("ruff"), "format", "."], [tool("black"), "."], [tool("isort"), "."]]
+    linters = [[tool("ruff"), "check", "."], [tool("flake8"), "."], [tool("pylint"), "--recursive=y", "."]]
+
+    def output(command: list[str]) -> str:
         out = subprocess.run(command, cwd=root, capture_output=True, text=True)
-        assert ".seamspec/" not in out.stdout + out.stderr, (command, out.stdout, out.stderr)
-    assert (root / ".seamspec/tests/test_inv_1a2b3c4d.py").read_text() == LOCKED
-    assert (root / "src/app.py").read_text() != "import os,sys\n"  # the project's own code is still formatted
+        return out.stdout + out.stderr
+
+    assert all(".seamspec/" in output(c) for c in linters)  # without the exclusions, they reach it
+    run(root)
+    for command in linters:
+        out = output(command)
+        assert "app.py" in out and ".seamspec/" not in out, (command, out)  # it ran, and only on the project
+    for command in formatters:
+        (root / "src/app.py").write_text("import os,sys\nx = {  'a':1 }\n")
+        done = subprocess.run(command, cwd=root, capture_output=True, text=True)
+        assert done.returncode == 0, (command, done.stderr)
+        assert (root / "src/app.py").read_text() != "import os,sys\nx = {  'a':1 }\n", command
+        assert (root / ".seamspec/tests/test_inv_1a2b3c4d.py").read_text() == LOCKED, command
 
 
 def test_pre_commit_never_hands_a_locked_test_to_a_hook(tmp_path: Path) -> None:
@@ -554,7 +560,7 @@ def test_prettierignore_must_skip_the_whole_folder(tmp_path: Path) -> None:
 
 
 def test_harness_folders_are_normalised() -> None:
-    assert le.js_harness_dirs(VITEST) == ["tests/seamspec"]
+    assert le.js_harnesses(VITEST) == ["tests/seamspec/"]
 
 
 def test_line_endings_are_kept(tmp_path: Path) -> None:
@@ -692,3 +698,192 @@ def test_a_root_key_can_follow_a_closed_block(tmp_path: Path) -> None:
     other = project(tmp_path / "b", {"ruff.toml": text})
     assert statuses(run(other)) == {"ruff": "added"}
     assert tomllib.loads((other / "ruff.toml").read_text())["cache-dir"] == "# x"
+
+
+# --- Copilot's review of PR #130 --------------------------------------------------------------------------
+
+
+def untouched(root: Path, runners: dict | None = None) -> dict[str, str]:
+    """Statuses after init, having checked that no file changed."""
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    planned = run(root, runners)
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+    assert all(i.line and i.why for i in planned.problems)
+    return statuses(planned)
+
+
+def js_runner(**settings: object) -> dict:
+    return {"js": type("R", (), settings)()}
+
+
+def test_a_runners_confirmed_settings_file_is_left_to_the_person(tmp_path: Path) -> None:
+    root = project(tmp_path, {"pyproject.toml": "[tool.ruff]\nline-length = 100\n"})
+    runners = {"pytest": RunnerCfg(cmd=["pytest"], filename="test_{id}.py", config_files=["./pyproject.toml"])}
+    assert untouched(root, runners) == {"ruff": "manual"}
+    assert "seamspec review" in le.plan(root, runners).items[0].why
+
+
+def test_a_linked_settings_file_stays_a_link(tmp_path: Path) -> None:
+    root = project(tmp_path, {"shared/ruff.toml": "line-length = 100\n"})
+    (root / "ruff.toml").symlink_to("shared/ruff.toml")
+    assert untouched(root) == {"ruff": "manual"}
+    assert (root / "ruff.toml").is_symlink()
+
+
+def test_one_file_that_cant_be_written_doesnt_stop_the_others(tmp_path: Path, monkeypatch, capsys) -> None:
+    files = {"pyproject.toml": "[tool.ruff]\n", ".flake8": "[flake8]\n", ".prettierrc": "{}\n"}
+    root = project(tmp_path, files)
+    monkeypatch.setattr(cli, "load_config", lambda root: type("C", (), {"runners": {}})())
+    real = le.atomic_write
+
+    def write(path: Path, text: str, **kw: object) -> None:
+        if path.name == ".flake8":
+            raise PermissionError(13, "Permission denied")
+        real(path, text, **kw)
+
+    monkeypatch.setattr(le, "atomic_write", write)
+    cli._init_lint(root)
+    out = capsys.readouterr().out
+    assert "added     pyproject.toml (ruff)" in out and "added     .prettierignore (prettier)" in out
+    assert "not saved .flake8 (flake8)" in out and "couldn't write .flake8" in out
+    assert (root / ".prettierignore").exists() and (root / ".flake8").read_text() == "[flake8]\n"
+
+
+@pytest.mark.parametrize("value", ["ruff = false", 'black = "x"', "isort = 1"])
+def test_a_tool_setting_that_isnt_a_table_is_reported(tmp_path: Path, value: str) -> None:
+    root = project(tmp_path, {"pyproject.toml": f"[tool]\n{value}\n"})
+    assert untouched(root) == {value.split()[0]: "manual"}
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("ruff.toml", 'extend-exclude = [\n  "a",\n# swerepo:begin\n  "b",\n]\n# swerepo:end\n'),
+        (".prettierignore", "dist\n# swerepo:begin\nbuild\n"),
+    ],
+)
+def test_a_list_that_reaches_into_a_marked_block_is_left_alone(tmp_path: Path, name: str, text: str) -> None:
+    root = project(tmp_path, {name: text, **({".prettierrc": "{}\n"} if "prettier" in name else {})})
+    assert list(untouched(root).values()) == ["manual"]
+
+
+def test_an_ini_item_goes_before_a_block_inside_the_list(tmp_path: Path) -> None:
+    block = "# swerepo:begin\n    b\n# swerepo:end\n"
+    root = project(tmp_path, {".flake8": f"[flake8]\nextend-exclude =\n    a,\n{block}"})
+    assert statuses(run(root)) == {"flake8": "updated"}
+    assert (root / ".flake8").read_text() == f"[flake8]\nextend-exclude =\n    a,\n    .seamspec\n{block}"
+
+
+def test_an_exclusion_inherited_from_default_isnt_replaced(tmp_path: Path) -> None:
+    root = project(tmp_path, {".flake8": "[DEFAULT]\nextend-exclude = build\n\n[flake8]\nmax-line-length = 100\n"})
+    assert untouched(root) == {"flake8": "manual"}
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        (".flake8", "[flake8]\nextend-exclude = test_inv_1.py\n"),
+        (".flake8", "[flake8]\nextend-exclude = test_inv_*.py\n"),
+        ("pyproject.toml", '[tool.isort]\nskip_glob = ["*/test_inv_*.py"]\n'),
+        ("pyproject.toml", "[tool.black]\nextend-exclude = 'test_inv_'\n"),
+        (".pylintrc", "[MAIN]\nignore-paths = .*test_inv_.*\n"),
+    ],
+)
+def test_matching_the_tests_by_name_isnt_skipping_the_folder(tmp_path: Path, name: str, text: str) -> None:
+    root = project(tmp_path, {name: text})
+    assert list(statuses(run(root)).values())[0] in ("added", "updated")
+    assert list(statuses(le.plan(root)).values()) == ["covered"]
+
+
+def test_ruffs_extend_keeps_the_exclusions_it_inherits(tmp_path: Path) -> None:
+    root = project(
+        tmp_path,
+        {
+            "base.toml": 'extend-exclude = ["vendor"]\nexclude = ["old"]\n',
+            "ruff.toml": 'extend = "base.toml"\n',
+            **{f"{d}/a.py": "import os\n" for d in ("vendor", "old", "src", ".seamspec/tests")},
+        },
+    )
+    check = [tool("ruff"), "check", "--no-cache", "--output-format", "concise", "."]
+
+    def checked() -> set[str]:
+        out = subprocess.run(check, cwd=root, capture_output=True, text=True).stdout
+        return {line.split(":")[0] for line in out.splitlines() if "F401" in line}
+
+    assert checked() == {"src/a.py", ".seamspec/tests/a.py"}
+    assert statuses(run(root)) == {"ruff": "added"}
+    assert checked() == {"src/a.py"}  # vendor and old are still left out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "exclude: '\\.py$'\nrepos: []\n",
+        "'exclude': '^vendor/'\nrepos: []\n",
+        '"exclude": ^vendor/\nrepos: []\n',
+        "{repos: [], exclude: ^vendor/}\n",
+        "exclude: ^vendor/\n  |^build/\nrepos: []\n",
+        "exclude: ^a/\nexclude: ^\\.seamspec/\nrepos: []\n",
+    ],
+)
+def test_pre_commits_own_exclude_is_found_however_its_written(tmp_path: Path, text: str) -> None:
+    assert untouched(project(tmp_path, {".pre-commit-config.yaml": text}), VITEST) == {"pre-commit": "manual"}
+
+
+def test_a_quoted_exclude_that_covers_them_counts(tmp_path: Path) -> None:
+    root = project(tmp_path, {".pre-commit-config.yaml": "\"exclude\": '^\\.seamspec/'\nrepos: []\n"})
+    assert untouched(root) == {"pre-commit": "covered"}
+
+
+@pytest.mark.parametrize(("name", "tool_name"), [(".prettierignore", "prettier"), (".flake8", "flake8")])
+def test_a_file_that_cant_be_read_is_never_replaced(tmp_path: Path, name: str, tool_name: str) -> None:
+    root = project(tmp_path, {".prettierrc": "{}\n"} if tool_name == "prettier" else {})
+    (root / name).write_bytes(b"# caf\xe9\ndist\n")
+    assert untouched(root) == {tool_name: "manual"}
+
+
+def test_prettierignore_that_brings_proposed_tests_back_isnt_covered(tmp_path: Path) -> None:
+    text = ".seamspec/**\n!.seamspec/proposed/\n!.seamspec/proposed/**\n"
+    root = project(tmp_path, {".prettierrc": "{}\n", ".prettierignore": text})
+    assert statuses(run(root)) == {"prettier": "updated"}
+    assert (root / ".prettierignore").read_text().endswith("\n.seamspec/\n")
+    assert statuses(le.plan(root)) == {"prettier": "covered"}
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "status"),
+    [
+        ("eslint.config.js", 'export default [{files: [".seamspec/**"], rules: {}}];\n', "manual"),
+        ("eslint.config.js", 'export default [{ignores: [".seamspec/"], rules: {semi: 2}}];\n', "manual"),
+        ("eslint.config.js", '// {ignores: [".seamspec/"]}\nexport default [];\n', "manual"),
+        ("eslint.config.js", 'export default [{ignores: [".seamspec/", "!.seamspec/tests/"]}];\n', "manual"),
+        ("eslint.config.js", 'export default [{name: "x", ignores: ["dist/", "**/.seamspec/**"]}];\n', "covered"),
+        ("eslint.config.js", 'export default defineConfig([globalIgnores([".seamspec/"])]);\n', "covered"),
+        (".eslintrc.json", '{"ignorePatterns": [".seamspec"], "rules": {}}\n', "covered"),
+        ("biome.json", '{"files": {"includes": [".seamspec/**"]}}\n', "manual"),
+        ("biome.jsonc", '{\n  // .seamspec is ours\n  "files": {}\n}\n', "manual"),
+        ("biome.json", '{"files": {"includes": ["!.seamspec", "**"]}}\n', "manual"),
+        ("biome.jsonc", '{\n  // ours\n  "files": {"includes": ["**", "!.seamspec"]},\n}\n', "covered"),
+        ("biome.json", '{"files": {"ignore": [".seamspec/**"]}}\n', "covered"),
+    ],
+)
+def test_eslint_and_biome_must_really_ignore_the_folder(tmp_path: Path, name: str, text: str, status: str) -> None:
+    assert list(untouched(project(tmp_path, {name: text})).values()) == [status]
+
+
+def test_tests_kept_beside_the_projects_own_are_excluded_by_name(tmp_path: Path) -> None:
+    shared = js_runner(harness_dir="tests", filename="seamspec_{id}.test.ts")
+    assert le.js_harnesses(shared) == ["tests/seamspec_inv_*.test.ts"]
+    root = project(tmp_path, {".pre-commit-config.yaml": "repos: []\n", ".prettierrc": "{}\n"})
+    run(root, shared)
+    first = (root / ".pre-commit-config.yaml").read_text().splitlines()[0]
+    pattern = re.compile(first.removeprefix("exclude: '").removesuffix("'"))
+    ignore = pathspec.GitIgnoreSpec.from_lines((root / ".prettierignore").read_text().splitlines())
+    for path, skipped in {
+        "tests/seamspec_inv_1a2b3c4d.test.ts": True,
+        ".seamspec/tests/x.py": True,
+        "tests/app.test.ts": False,
+        "src/tests/seamspec_inv_1a2b3c4d.test.ts": False,
+    }.items():
+        assert bool(pattern.search(path)) == skipped and ignore.match_file(path) == skipped, path
+    assert statuses(le.plan(root, shared)) == {"pre-commit": "covered", "prettier": "covered"}

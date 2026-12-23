@@ -340,18 +340,14 @@ def _init_lint(root: Path) -> None:
     if not planned.changes and not planned.problems:
         return
     typer.echo("Linters and formatters: locked rule tests are hashed, so they must skip SeamSpec's files.")
-    try:
-        lint_exclusions.apply(root, planned)
-        failed = None
-    except OSError as exc:
-        failed = exc
+    failed = lint_exclusions.apply(root, planned)
     for item in planned.changes:
-        status = "not saved" if failed else item.status
+        status = "not saved" if item.path in failed else item.status
         typer.echo(f"  {status:<9} {item.path} ({item.tool}): {item.line}")
     for item in planned.problems:
         typer.echo(f"  by hand   {item.path} ({item.tool}): {item.why}. Add {item.line}")
-    if failed:
-        typer.echo(f"  note: couldn't write them ({failed}); `seamspec doctor` lists what to add.")
+    for rel, exc in failed.items():
+        typer.echo(f"  note: couldn't write {rel} ({exc}); `seamspec doctor` says what to add.")
 
 
 def _init_ci(root: Path, mode: str, wanted: bool | None) -> None:

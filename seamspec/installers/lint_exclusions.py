@@ -49,8 +49,8 @@ PRETTIER_CONFIGS = (
     "prettier.config.js", "prettier.config.cjs", "prettier.config.mjs", "prettier.config.ts",
 )  # fmt: skip
 ESLINT_CONFIGS = (
-    "eslint.config.js", "eslint.config.cjs", "eslint.config.mjs", "eslint.config.ts", "eslint.config.cts",
-    "eslint.config.mts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yaml",
+    "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts",
+    "eslint.config.cts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yaml",
     ".eslintrc.yml", ".eslintignore",
 )  # fmt: skip
 BIOME_CONFIGS = ("biome.json", "biome.jsonc")
@@ -102,8 +102,10 @@ def _blocks(text: str) -> list[tuple[int, int, str]]:
     return found
 
 
-def _in_block(text: str, pos: int) -> str | None:
-    return next((name for start, end, name in _blocks(text) if start <= pos <= end), None)
+def _in_block(text: str, pos: int, end: int | None = None) -> str | None:
+    """The block `pos` is in, or (with `end`) one that overlaps `pos`..`end`: a list can start outside a
+    block and end inside it (Copilot, PR #130)."""
+    return next((name for a, b, name in _blocks(text) if a <= (pos if end is None else end) and pos <= b), None)
 
 
 # --- a small TOML scanner: headers, keys and value spans, never changing anything ------------------
@@ -368,7 +370,8 @@ def _toml_edit(text: str, spec: _TomlSpec, root_level: bool = False) -> tuple[st
             raise _Refused(f"its settings are inside {where}'s marked block, which SeamSpec never edits")
     elif table and _get(data, table) is not None:
         # the table exists only through dotted keys or a parent's inline table: don't guess where
-        if not all(isinstance(v, dict) for v in _get(data, table).values()):
+        settings = _get(data, table)
+        if not isinstance(settings, dict) or not all(isinstance(v, dict) for v in settings.values()):
             raise _Refused(f"[{'.'.join(table)}] isn't written as its own table")
     if key is None:
         value = f"'{spec.item}'" if spec.regex else f'["{spec.item}"]'
@@ -380,9 +383,9 @@ def _toml_edit(text: str, spec: _TomlSpec, root_level: bool = False) -> tuple[st
         _same(new, expected)
         return "added", new, line
     written, line_start, value_start = key
-    if where := _in_block(text, line_start):
-        raise _Refused(f"its {written} is inside {where}'s marked block, which SeamSpec never edits")
     end = _value_end(doc, value_start)
+    if where := _in_block(text, line_start, end):
+        raise _Refused(f"its {written} is inside {where}'s marked block, which SeamSpec never edits")
     old = _get(data, (*path_prefix, written))
     if spec.regex:
         if not isinstance(old, str):
@@ -443,6 +446,8 @@ def _ini_edit(
     key_re = re.compile(rf"^({'|'.join(re.escape(k) for k in keys)})[ \t]*[=:]")
     key_at = next((i for i in range(at + 1, end) if key_re.match(lines[i])), None)
     if key_at is None:
+        if inherited := next((k for k in keys if k in old.get(section, {})), None):  # from [DEFAULT]
+            raise _Refused(f"[{section}] takes its {inherited} from another section, which a new one would replace")
         line = f"{add_key} = {item}"
         new_lines = [*lines[: at + 1], line + "\n", *lines[at + 1 :]]
         if not lines[at].endswith("\n"):
@@ -455,14 +460,15 @@ def _ini_edit(
         return "added", new, line
     key_match = key_re.match(lines[key_at])
     written = key_match.group(1)
-    if where := _in_block(text, sum(len(ln) for ln in lines[:key_at])):
-        raise _Refused(f"its {written} is inside {where}'s marked block, which SeamSpec never edits")
     last = key_at
     for i in range(key_at + 1, end):
         if lines[i].strip() and lines[i][:1] in " \t" and not lines[i].lstrip().startswith(("#", ";")):
             last = i
         elif lines[i].strip():
             break
+    starts = [sum(len(ln) for ln in lines[:i]) for i in (key_at, last + 1)]
+    if where := _in_block(text, starts[0], starts[1] - 1):
+        raise _Refused(f"its {written} is inside {where}'s marked block, which SeamSpec never edits")
     full = lines[last].rstrip("\r\n")
     eol = lines[last][len(full) :]
     value_from = key_match.end() if last == key_at else 0
@@ -504,14 +510,19 @@ def _split_csv(value: str) -> list[str]:  # pylint: commas only
 # --- does an existing setting already cover .seamspec? ----------------------------------------------
 
 
-# Each tool matches in its own way, so each check follows that tool's source (Gemini, I13-F08). Covering only
-# `.seamspec/tests` isn't enough: proposed and retired tests sit beside it.
-_SAMPLES = [f"{SEAMSPEC_DIR}/{p}/test_inv_1.py" for p in ("tests", "proposed/inv_1", "retired/inv_1")]
+# Each tool matches in its own way, so each check follows that tool's source (Gemini, I13-F08). A setting counts
+# only if it skips the folder whatever is in it: matching the tests by name (`test_*.py`) isn't enough, so half
+# the probes have names no real pattern would aim at (Copilot, PR #130).
+_PROBES = [
+    folder + name
+    for folder in ("", "tests/", "proposed/inv_1a2b3c4d/", "retired/inv_1a2b3c4d/", "invariants/", "adrs/", "~q/")
+    for name in ("test_inv_1a2b3c4d.py", "inv_1a2b3c4d.test.ts", "inv_1a2b3c4d.json", "~w.~z")
+]
 
 
 def _skips_all(skips: Callable[[str], bool]) -> bool:
-    """The tool skips the folder itself (so never looks inside), or every test in it."""
-    return skips(SEAMSPEC_DIR) or all(skips(p) for p in _SAMPLES)
+    """The tool skips the folder itself (so never looks inside), or everything in it."""
+    return skips(SEAMSPEC_DIR) or all(skips(f"{SEAMSPEC_DIR}/{p}") for p in _PROBES)
 
 
 def _ruff_covers(patterns: list[str]) -> bool:
@@ -532,7 +543,7 @@ def _black_covers(pattern: str) -> bool:
         regex = re.compile(("(?x)" if "\n" in pattern else "") + pattern)
     except re.error:
         return False
-    found = [regex.search(p) for p in ("/.seamspec/", "/.seamspec/tests/test_inv_1.py")]
+    found = [regex.search(p) for p in ("/.seamspec/", *(f"/{SEAMSPEC_DIR}/{q}" for q in _PROBES))]
     return all(m is not None and m.group(0) for m in found)
 
 
@@ -575,13 +586,31 @@ def _list(value: Any) -> list:
     return value if isinstance(value, list) else []
 
 
+class _Unreadable(Exception):
+    """A tool's own settings file is there but can't be read."""
+
+    def __init__(self, rel: str, why: str) -> None:
+        super().__init__(why)
+        self.rel = rel
+
+
+# Files many tools share: one that can't be read says nothing about which tools the project uses.
+_SHARED = ("pyproject.toml", "setup.cfg", "tox.ini")
+
+
 def _read(root: Path, rel: str, texts: dict[str, str]) -> str | None:
+    """The file's text; None when there is no such file."""
     if rel in texts:
         return texts[rel]
     try:
         return (root / rel).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         return None
+    except (OSError, UnicodeDecodeError) as exc:
+        if rel in _SHARED:
+            return None
+        why = "it isn't UTF-8 text" if isinstance(exc, UnicodeDecodeError) else f"it can't be read ({exc.strerror})"
+        raise _Unreadable(rel, why) from None
 
 
 def _toml_tool(
@@ -837,8 +866,30 @@ def _pylint(root: Path, texts: dict[str, str]) -> Exclusion | None:
     return None
 
 
-_YAML_EXCLUDE = re.compile(r"^exclude[ \t]*:[ \t]*(.*)$", re.MULTILINE)
-_YAML_TOP_KEY = re.compile(r"^[A-Za-z_][\w-]*[ \t]*:", re.MULTILINE)
+_YAML_TOP_KEY = re.compile(r"""(['"]?)([A-Za-z_][\w-]*)\1[ \t]*:(?:[ \t]+(.*))?$""")
+
+
+def _yaml_top(text: str) -> list[tuple[int, str, str | None]] | None:
+    """(offset, key, value on its line) of each top-level key; the value is None when it goes on over more
+    lines. None when a top-level line isn't a plain or quoted key, a list item or a comment: SeamSpec has no
+    YAML parser, so it doesn't guess."""
+    found: list[tuple[int, str, str | None]] = []
+    at = 0
+    for line in text.splitlines(keepends=True):
+        start, at, bare = at, at + len(line), line.rstrip()
+        if not bare or bare.startswith("#"):
+            continue
+        if line[0] in " \t":
+            if found and not bare.lstrip().startswith("#"):
+                found[-1] = (*found[-1][:2], None)
+        elif bare == "-" or bare.startswith("- "):
+            if not found:
+                return None
+        elif m := _YAML_TOP_KEY.match(bare):
+            found.append((start, m.group(2), m.group(3) or ""))
+        elif bare != "---" or found:
+            return None
+    return found
 
 
 _YAML_ESCAPES = {
@@ -886,34 +937,50 @@ def _yaml_scalar(raw: str) -> str | None:
     return None
 
 
-def _precommit(root: Path, texts: dict[str, str], harness_dirs: list[str]) -> Exclusion | None:
-    paths = [SEAMSPEC_DIR, *harness_dirs]
-    pattern = "^" + (re.escape(paths[0]) + "/" if len(paths) == 1 else "(" + "|".join(map(re.escape, paths)) + ")/")
+def _regex(entry: str) -> str:
+    """A `wanted()` entry as a regex: a folder and everything in it, or the files a glob names."""
+    return re.escape(entry).replace(r"\*", "[^/]*") + ("" if entry.endswith("/") else "$")
+
+
+def _probes(entry: str) -> list[str]:
+    if entry.endswith("/"):
+        return [entry.replace("*", "1a2b3c4d") + p for p in _PROBES]
+    return [entry.replace("*", x) for x in ("1a2b3c4d", "~q")]
+
+
+def _precommit(root: Path, texts: dict[str, str], wanted: list[str]) -> Exclusion | None:
+    parts = [_regex(w) for w in wanted]
+    if len(parts) > 1 and all(w.endswith("/") for w in wanted):
+        pattern = "^(" + "|".join(p.removesuffix("/") for p in parts) + ")/"
+    else:
+        pattern = "^" + (parts[0] if len(parts) == 1 else "(" + "|".join(parts) + ")")
     line = f"exclude: '{pattern}'"
-    samples = [f"{p}/test_inv_1.py" for p in paths]
     for rel in PRECOMMIT_FILES:
         text = _read(root, rel, texts)
         if text is None:
             continue
-        found = _YAML_EXCLUDE.search(text)
+        keys = _yaml_top(text)
+        if keys is None:
+            why = "it is written in a form SeamSpec doesn't read"
+            return Exclusion("pre-commit", rel, "manual", f"{line} (a top-level key)", why)
+        found = [value for _, key, value in keys if key == "exclude"]
         if found:
-            value = _yaml_scalar(found.group(1))
+            value = _yaml_scalar(found[0]) if len(found) == 1 and found[0] is not None else None
             try:
-                ok = value is not None and all(re.search(value, s) for s in samples)
+                ok = value is not None and all(re.search(value, p) for w in wanted for p in _probes(w))
             except re.error:
                 ok = False
             if ok:
                 return Exclusion("pre-commit", rel, "covered")
             why = ("its top-level exclude: doesn't cover them" if value is not None
                    else "its top-level exclude: is written in a form SeamSpec doesn't read")  # fmt: skip
-            hand = f"make the top-level exclude: also match {', '.join(p + '/' for p in paths)}"
+            hand = f"make the top-level exclude: also match {', '.join(wanted)}"
             return Exclusion("pre-commit", rel, "manual", hand, why)
-        first = _YAML_TOP_KEY.search(text)
-        if first is None or (where := _in_block(text, first.start())):
-            why = "no top-level key to put it next to" if first is None else f"inside {where}'s marked block"
+        if not keys or (where := _in_block(text, keys[0][0])):
+            why = "no top-level key to put it next to" if not keys else f"inside {where}'s marked block"
             return Exclusion("pre-commit", rel, "manual", f"{line} (a top-level key)", why)
-        new = text[: first.start()] + line + "\n" + text[first.start() :]
-        texts[rel] = new
+        at = keys[0][0]
+        texts[rel] = text[:at] + line + "\n" + text[at:]
         return Exclusion("pre-commit", rel, "added", line)
     return None
 
@@ -936,88 +1003,194 @@ def _uses(root: Path, configs: tuple[str, ...], package: str, key: str | None = 
     return "package.json" if package in deps or (key and key in data) else None
 
 
-def _prettier(root: Path, texts: dict[str, str], harness_dirs: list[str]) -> Exclusion | None:
+def _ignored(text: str, wanted: list[str]) -> list[str]:
+    """The entries that this gitignore-style text skips whatever is in them. Only the lines after the last
+    `!` count: a later `!` can bring part of a folder back (Copilot, PR #130)."""
+    lines = text.splitlines()
+    last = max((i for i, ln in enumerate(lines) if ln.startswith("!")), default=-1)
+    spec = pathspec.GitIgnoreSpec.from_lines(lines[last + 1 :])
+    return [w for w in wanted if all(spec.match_file(p) for p in _probes(w))]
+
+
+def _prettier(root: Path, texts: dict[str, str], wanted: list[str]) -> Exclusion | None:
     if _uses(root, PRETTIER_CONFIGS, "prettier", "prettier") is None:
         return None
     rel = ".prettierignore"
-    wanted = [f"{SEAMSPEC_DIR}/", *(d.rstrip("/") + "/" for d in harness_dirs)]
     text = _read(root, rel, texts)
-    if text is None:
-        new = f"# {COMMENT}\n" + "".join(f"{w}\n" for w in wanted)
-        texts[rel] = new
-        return Exclusion("prettier", rel, "added", ", ".join(wanted))
-    spec = pathspec.GitIgnoreSpec.from_lines(text.splitlines())
-    # Every kind of file prettier formats that SeamSpec keeps there, not only the tests: a reformatted runner
-    # config fails its fingerprint, and records are SeamSpec's to write.
-    probes = ("inv_1.test.ts", "tests/inv_1.test.js", "invariants/inv_1.json", "adrs/ADR-1.md", "vitest.config.mjs")
-    missing = [w for w in wanted if not all(spec.match_file(w + probe) for probe in probes)]
+    covered = _ignored(text or "", wanted)
+    missing = [w if w.endswith("/") else f"/{w}" for w in wanted if w not in covered]  # `/`: only at this path
     if not missing:
         return Exclusion("prettier", rel, "covered")
-    tail = "" if text.endswith("\n") or not text else "\n"
-    texts[rel] = text + tail + f"# {COMMENT}\n" + "".join(f"{m}\n" for m in missing)
-    return Exclusion("prettier", rel, "updated", ", ".join(missing))
+    if text and (where := _in_block(text, len(text))):
+        return Exclusion("prettier", rel, "manual", ", ".join(missing), ONLY_IN_BLOCK.format(where=where))
+    tail = "" if not text or text.endswith("\n") else "\n"
+    texts[rel] = (text or "") + tail + f"# {COMMENT}\n" + "".join(f"{m}\n" for m in missing)
+    return Exclusion("prettier", rel, "added" if text is None else "updated", ", ".join(missing))
 
 
-def _js_notes(root: Path, harness_dirs: list[str]) -> list[Exclusion]:
-    """eslint and biome: never edited. Covered when their config names every folder to skip (`.seamspec`
-    and each JavaScript harness folder): a text check, since their configs can be code."""
+# eslint and biome are never edited, and their configs can be code. They count as covered only when the setting
+# that ignores files is written out as a list of strings SeamSpec can read (Copilot, PR #130).
+_JS_STRING = r"""(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')"""
+_JS_COMMENT = re.compile(rf"({_JS_STRING}|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*.*?\*/", re.DOTALL)
+_ESLINT_LIST = re.compile(
+    rf"""(?:\bglobalIgnores\s*\(\s*|["']?\b(ignores|ignorePatterns)["']?\s*:\s*)"""
+    rf"""\[((?:\s|,|{_JS_STRING})*)\]"""
+)
+
+
+def _enclosing(text: str, start: int, end: int) -> str | None:
+    """The rest of the `{…}` around `text[start:end]`, strings and nested values included; None if unclosed."""
+    depth, a = 0, start - 1
+    while a >= 0 and not (text[a] == "{" and depth == 0):
+        depth += (text[a] in ")]}") - (text[a] in "([{")
+        a -= 1
+    depth, b = 0, end
+    while b < len(text) and not (text[b] == "}" and depth == 0):
+        depth += (text[b] in "([{") - (text[b] in ")]}")
+        b += 1
+    return text[a + 1 : start] + text[end:b] if a >= 0 and b < len(text) else None
+
+
+def _eslint_skips(text: str, wanted: list[str]) -> bool:
+    """A flat config's global ignores (an object with nothing but `ignores` and `name`, or
+    `globalIgnores([…])`), or an old config's `ignorePatterns`."""
+    text = _JS_COMMENT.sub(lambda m: m.group(1) or " ", text)
+    skipped: set[str] = set()
+    for m in _ESLINT_LIST.finditer(text):
+        items = [i[1:-1] for i in re.findall(_JS_STRING, m.group(2))]
+        if any(i.startswith("!") for i in items):
+            return False
+        if m.group(1) == "ignores":
+            rest = _enclosing(text, m.start(), m.end())
+            if rest is None or re.sub(rf"""["']?\bname["']?\s*:\s*{_JS_STRING}|[\s,]""", "", rest):
+                continue  # `ignores` beside other keys only narrows that object
+        for item in items:
+            item = item.removeprefix("**/")
+            if m.group(1) == "ignorePatterns":  # gitignore style: a bare name is the folder too
+                item = item.removeprefix("/")
+                skipped.add(f"{item}/")
+            skipped |= {item, item.removesuffix("**/*"), item.removesuffix("**")}
+    return all(w in skipped for w in wanted)
+
+
+def _biome_skips(text: str, wanted: list[str]) -> bool:
+    """`files.includes` with `!` entries and nothing included after them (biome 2), or `files.ignore` (1)."""
+    try:
+        data = json.loads(re.sub(r",(\s*[\]}])", r"\1", _JS_COMMENT.sub(lambda m: m.group(1) or " ", text)))
+    except ValueError:
+        return False
+    files = data.get("files") if isinstance(data, dict) else None
+    files = files if isinstance(files, dict) else {}
+    includes = [str(i) for i in _list(files.get("includes"))]
+    last = max((i for i, item in enumerate(includes) if not item.startswith("!")), default=-1)
+    items = [i.lstrip("!") for i in includes[last + 1 :]] + [str(i) for i in _list(files.get("ignore"))]
+    items = [i.removeprefix("**/") for i in items if not i.startswith("!")]
+    return all(any(i in (w, w.removesuffix("/"), f"{w}**") for i in items) for w in wanted)
+
+
+def _js_notes(root: Path, wanted: list[str]) -> list[Exclusion]:
+    """eslint and biome: `covered` when their config clearly skips every entry, else what to add."""
     out = []
-    names = [SEAMSPEC_DIR, *(d.rstrip("/") for d in harness_dirs)]
-    folders = ", ".join(n + "/" for n in names)
+    folders = ", ".join(wanted)
     for tool, configs, package, key in (("eslint", ESLINT_CONFIGS, "eslint", "eslintConfig"),
                                         ("biome", BIOME_CONFIGS, "@biomejs/biome", None)):  # fmt: skip
         rel = _uses(root, configs, package, key)
         if rel is None:
             continue
-        texts = [_read(root, c, {}) or "" for c in configs if (root / c).is_file()]
-        if key and key in (pkg := _package_json(root)):
-            texts.append(json.dumps(pkg[key]))
-        if any(all(n in t for n in names) for t in texts):
-            out.append(Exclusion(tool, rel, "covered"))
-        else:
-            hand = f"ignore {folders} in its config" + (" (`ignores` in eslint.config.*)" if tool == "eslint" else
-                                                        " (`files.includes` with `!` entries)")  # fmt: skip
-            out.append(Exclusion(tool, rel, "manual", hand, "SeamSpec doesn't edit its config"))
+        hand = f"ignore {folders} in its config" + (
+            " (a separate `{ ignores: […] }` in eslint.config.*)" if tool == "eslint" else
+            " (`files.includes` with `!` entries last)")  # fmt: skip
+        try:
+            text = (_read(root, rel, {}) or "") if rel != "package.json" else ""
+            if tool == "biome":
+                ok = _biome_skips(text, wanted)
+            elif rel.startswith("eslint.config."):  # eslint reads nothing else then
+                ok = _eslint_skips(text, wanted)
+            else:
+                old = json.dumps(_package_json(root).get(key or "", {})) if rel == "package.json" else text
+                ignore = _read(root, ".eslintignore", {}) or ""
+                ok = (rel != ".eslintignore" and _eslint_skips(old, wanted)) or len(_ignored(ignore, wanted)) == len(
+                    wanted
+                )
+        except _Unreadable as exc:
+            out.append(Exclusion(tool, exc.rel, "manual", hand, str(exc)))
+            continue
+        why = "SeamSpec doesn't edit its config, and can't tell from it that they are skipped"
+        out.append(Exclusion(tool, rel, "covered") if ok else Exclusion(tool, rel, "manual", hand, why))
     return out
 
 
-def js_harness_dirs(runners: dict[str, Any]) -> list[str]:
-    """Harness folders of JavaScript runners outside `.seamspec/` (vitest's `tests/seamspec`)."""
-    out = []
+def js_harnesses(runners: dict[str, Any]) -> list[str]:
+    """Where JavaScript runners outside `.seamspec/` keep their rule tests: the folder (`tests/seamspec/`) when
+    its name says it is SeamSpec's, else only the files (`tests/inv_*.test.ts`), since the project's own
+    tests may be beside them (Copilot, PR #130)."""
+    out: list[str] = []
     for runner in runners.values():
-        folder = str(getattr(runner, "harness_dir", "")).strip().strip("/")
-        folder = PurePosixPath(folder).as_posix() if folder else ""  # "./tests/seamspec" → "tests/seamspec"
-        folder = "" if folder == "." else folder
+        folder = PurePosixPath(str(getattr(runner, "harness_dir", "")).strip().strip("/"))
         name = str(getattr(runner, "filename", ""))
-        outside = folder and not (folder + "/").startswith(SEAMSPEC_DIR + "/")
-        if outside and name.endswith(JS_SUFFIXES) and folder not in out:
-            out.append(folder)
+        if not name.endswith(JS_SUFFIXES) or folder.parts[:1] == (SEAMSPEC_DIR,):
+            continue
+        if "seamspec" in folder.name:
+            entry = f"{folder.as_posix()}/"
+        else:
+            entry = (folder / name.replace("{id}", "inv_*")).as_posix()
+        if entry not in out:
+            out.append(entry)
     return out
+
+
+def _off_limits(root: Path, rel: str, runners: dict[str, Any]) -> str | None:
+    """Why SeamSpec leaves this file to the person, however simple the edit."""
+    if (root / rel).is_symlink():  # writing would replace the link with a copy
+        return "it is a link to another file"
+    confirmed = {PurePosixPath(f).as_posix() for r in runners.values() for f in getattr(r, "config_files", None) or []}
+    if rel in confirmed:  # its fingerprint is confirmed by a person (§12.2)
+        return "it is one of your test runner's settings files; confirm the change in `seamspec review`"
+    return None
 
 
 def plan(root: Path, runners: dict[str, Any] | None = None) -> Plan:
     """What `seamspec init` would change, and what `doctor` reports. Reads only."""
-    texts: dict[str, str] = {}
-    harness_dirs = js_harness_dirs(runners or {})
-    out = Plan(texts=texts)
-    for check in (_ruff, _black, _isort, _flake8, _pylint):
-        found = check(root, texts)
-        if found is not None:
-            out.items.append(found)
-    for found in (_precommit(root, texts, harness_dirs), _prettier(root, texts, harness_dirs)):
-        if found is not None:
-            out.items.append(found)
-    out.items.extend(_js_notes(root, harness_dirs))
+    runners = runners or {}
+    wanted = [f"{SEAMSPEC_DIR}/", *js_harnesses(runners)]
+    out = Plan()
+    checks: tuple[tuple[str, Callable[[dict[str, str]], Exclusion | None]], ...] = (
+        ("ruff", lambda texts: _ruff(root, texts)),
+        ("black", lambda texts: _black(root, texts)),
+        ("isort", lambda texts: _isort(root, texts)),
+        ("flake8", lambda texts: _flake8(root, texts)),
+        ("pylint", lambda texts: _pylint(root, texts)),
+        ("pre-commit", lambda texts: _precommit(root, texts, wanted)),
+        ("prettier", lambda texts: _prettier(root, texts, wanted)),
+    )
+    for tool, check in checks:
+        texts = dict(out.texts)
+        try:
+            found = check(texts)
+        except _Unreadable as exc:
+            found = Exclusion(tool, exc.rel, "manual", f"an exclusion for {', '.join(wanted)}", str(exc))
+        if found is None:
+            continue
+        if found.status in ("added", "updated"):
+            if why := _off_limits(root, found.path, runners):
+                key, _, item = found.line.partition(": added ")
+                found = Exclusion(tool, found.path, "manual", f"{item} to {key}" if item else key, why)
+            else:
+                out.texts = texts
+        out.items.append(found)
+    out.items.extend(_js_notes(root, wanted))
     return out
 
 
-def apply(root: Path, planned: Plan) -> None:
+def apply(root: Path, planned: Plan) -> dict[str, OSError]:
     """Write the planned files, each in one step (`atomic_write`), keeping the file's line endings. Each was
-    checked when it was planned."""
+    checked when it was planned. Returns the ones that couldn't be written; the others still are."""
+    failed: dict[str, OSError] = {}
     for rel, text in planned.texts.items():
         path = root / rel
         try:
-            crlf = b"\r\n" in path.read_bytes()
-        except FileNotFoundError:
-            crlf = False
-        atomic_write(path, text, newline="\r\n" if crlf else "\n")
+            crlf = path.exists() and b"\r\n" in path.read_bytes()
+            atomic_write(path, text, newline="\r\n" if crlf else "\n")
+        except OSError as exc:
+            failed[rel] = exc
+    return failed
