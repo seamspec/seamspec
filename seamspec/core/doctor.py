@@ -127,10 +127,17 @@ def default_base() -> str:
 
 
 def _local_checks(root: Path, cfg: Any, records: dict[str, dict[str, Any]], report: DoctorReport) -> None:
-    from ..installers import claude_plugin, directive, git_hooks
+    from ..installers import claude_plugin, directive, git_hooks, lint_exclusions
     from .store import RecordError, Store
 
-    report.checks += ["journal", "directive", "pre-commit hook", "allowlist", "machine path", "host files"]
+    report.checks += ["journal", "directive", "pre-commit hook", "allowlist", "machine path", "host files", "linters"]
+    for item in lint_exclusions.plan(root, cfg.runners).items:  # ADR-20261201-7c4e
+        if item.status in ("added", "updated"):
+            report.add("warning", "linters", f"{item.tool} ({item.path}) doesn't skip SeamSpec's files, so it can "
+                       f"reformat or flag a locked rule test: rerun `seamspec init`, or add {item.line}")  # fmt: skip
+        elif item.status == "manual":
+            report.add("warning", "linters", f"{item.tool} ({item.path}) may reformat or flag a locked rule test "
+                       f"({item.why}): add {item.line}")  # fmt: skip
     try:
         for problem in journal.unjournaled_changes(Store(root)):
             report.add("error", "journal", problem)

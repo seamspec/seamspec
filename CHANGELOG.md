@@ -7,6 +7,9 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 ### Changed
 - **A test that runs other programs or uses the network no longer fills the review screen.** In 0.1.3, `seamspec review` printed such a test in full, so in a project whose tests set up a git repository with `subprocess`, every rule was printed whole. The card now lists just the lines that use `subprocess` (or `socket`, `os.system`, `child_process`, `fetch`, …), with their line numbers; `--full` still prints everything. The whole test is still printed when those lines can't all be listed (an alias, or a client, session or process object used again later), when no checks were recognised, or when a Python test can't be read.
 
+### Fixed
+- **`seamspec init` keeps your linters and formatters out of SeamSpec's files.** A locked rule test is hashed, so when `ruff format .` (or black, isort, flake8, pylint, a pre-commit hook or prettier) reformatted or flagged one, CI failed or the next commit was refused as tampering. `init` now adds `.seamspec` to each of those tools the project configures, using the option that adds to your own exclusions (`extend-exclude`, `extend_skip`, `ignore-paths`, a top-level pre-commit `exclude:`, `.prettierignore`), changing one line or one list item and printing it. A file it can't edit safely, a linked file, a settings file your test runner's fingerprint covers, settings inside another tool's marked block, eslint, biome, and ruff or black listed as a dependency with no settings yet are listed with what to add by hand, and `seamspec doctor` reports any that still reach SeamSpec's files. If you run SeamSpec's check through pre-commit, give that step `always_run: true`: `init` asks for it, since pre-commit otherwise skips the step when a commit changes only `.seamspec/`.
+
 ## [0.1.3] - 2026-12-08
 
 A shorter review screen, and the commit check stays with the folder that set it up.

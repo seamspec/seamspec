@@ -48,6 +48,7 @@ It asks a few questions. Nothing outside your project changes without a yes.
 - a short **SeamSpec block** in `CLAUDE.md` (and `AGENTS.md` for other editors): when to propose rules, what not to touch;
 - a **git pre-commit hook** that runs your approved rules;
 - **`BRAINDUMP.md`**: your scratchpad, git-ignored;
+- one line in the settings of each **linter and formatter** you use (ruff, black, isort, flake8, pylint, pre-commit, prettier), so they skip `.seamspec/`: approved rule tests are locked, and a formatter that rewrites one blocks your next commit. `init` prints each line it adds; for tools it doesn't edit (eslint, biome, or ruff and black with no settings yet) it says what to add, and `seamspec doctor` repeats it until it's done;
 - with `--hosts cursor,vscode,antigravity`: those editors' settings, hooks and commands.
 
 Then do the one-time step for your editor in [editors.md](editors.md), for example switching SeamSpec's server on in Cursor.
@@ -178,6 +179,7 @@ A captured rule follows what was said. If you said `max_attempts=5`, the rule ma
      - the SeamSpec block in `CLAUDE.md` / `AGENTS.md`, between the `seamspec:begin` and `seamspec:end` markers, and in `strict` mode the one in `.github/CODEOWNERS`;
      - the `seamspec` server in `.cursor/mcp.json`, `.vscode/mcp.json` and `.agents/mcp_config.json`;
      - the hooks that run `seamspec` in `.cursor/hooks.json` and `.agents/hooks.json`;
+     - the `.seamspec` exclusions `init` added to your linter and formatter settings (`extend-exclude`, `extend_skip`, `ignore-paths`, pre-commit's top-level `exclude:`, and SeamSpec's lines in `.prettierignore`);
      - SeamSpec's lines in `.gitignore`. If you keep `BRAINDUMP.md` (it's yours), keep its lines (for a file set in `braindump.path` or a link, the one for the file it points to as well), so your notes stay out of the commit. Keep the `.claude/settings.local.json` line too while that file exists: it holds this machine's Claude Code settings.
   6. **Commit** the removal. Check `git status` first: nothing personal should be staged.
   7. **The command itself:** `uv tool uninstall seamspec`, once no project uses it.
