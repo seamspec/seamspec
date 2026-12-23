@@ -667,13 +667,41 @@ def test_review_full_prints_the_whole_test(in_repo: Path) -> None:
     assert "       1 | from src.queue import backoff_delay" in card
 
 
-def test_a_test_that_reaches_outside_is_always_shown_in_full(in_repo: Path) -> None:
-    """The one case where the code is what matters: it uses the network or runs other programs."""
-    code = "import subprocess\n\n\ndef test_runs():\n    assert subprocess.run(['true']).returncode == 0\n"
-    propose(in_repo, code=code)
+GIT_SETUP_TEST = """import subprocess
+
+from src.queue import backoff_delay
+
+
+def _repo(path):
+    subprocess.run(
+        ["git", "init", "-q", str(path)],
+        check=True,
+    )
+    return path
+
+
+def test_runs(tmp_path):
+    root = _repo(tmp_path)
+    setup = [1, 2, 3]
+    assert root.exists()
+    assert backoff_delay(setup[0]) <= 30
+"""
+
+
+def test_a_test_that_reaches_outside_shows_those_lines(in_repo: Path) -> None:
+    """One of the owner's projects (2026-12-08): every test set up a git repository with `subprocess`, so
+    every test was printed whole. The card now shows the lines that use it (ADR-20261208-e4a1)."""
+    propose(in_repo, code=GIT_SETUP_TEST)
     out = runner.invoke(app, ["review"], input="n\ns\n").output
-    assert "The full test (check lines are marked >, shown because it uses subprocess):" in out
-    assert "       1 | import subprocess" in out
+    assert "! it uses subprocess: a behavior test rarely needs the network or other programs" in out
+    assert "Lines that use subprocess (the whole test: the file above, or --full):" in out
+    shown = ["   1  import subprocess", "   7  subprocess.run(", '   8  ["git", "init", "-q", str(path)],']
+    for line in [*shown, "   9  check=True,", "  10  )"]:
+        assert f"    {line}" in out
+    assert "      15  root = _repo(tmp_path)" in out  # a call to the helper that runs it
+    assert "setup = [1, 2, 3]" not in out and "The full test" not in out
+    full = runner.invoke(app, ["review", "--full"], input="n\ns\n").output
+    assert "      16 |     setup = [1, 2, 3]" in full
 
 
 def test_approve_shows_the_card_and_full_on_request(in_repo: Path) -> None:
@@ -790,15 +818,19 @@ def test_what_counts_as_a_check(code: str, checks: list[tuple[int, str]], warnin
         ("vitest", "import c from /* x */ 'node:child_process';\nexpect(c).toBeTruthy();\n", "it uses child_process"),
         ("vitest", "const h = require('./helpers');\nexpect(vi.importActual).toBeTruthy();\n", ""),
         ("vitest", "const ws = new WebSocket('ws://x');\nexpect(ws).toBeTruthy();\n", "it uses WebSocket"),
+        ("vitest", "// fetch it\nconst api = make({ fetch: mock });\nexpect(api).toBe(1); // fetch\n", ""),  # a key, comments  # noqa: E501
         ("vitest", "import { prefetch } from './a';\nexpect(client.fetch(prefetch())).toBe(1);\n", ""),  # not global
     ],
 )  # fmt: skip
-def test_when_the_card_is_not_enough(runner_name: str, code: str, whole: str) -> None:
-    """Gemini review R13-F01: the whole test is printed when it reaches outside, or when the check
-    list can't stand in for the code."""
+def test_what_the_card_flags(runner_name: str, code: str, whole: str) -> None:
+    """Gemini review R13-F01, Copilot on #125: what counts as reaching outside, and when the check list
+    can't stand in for the code. Reaching outside now shows those lines (ADR-20261208-e4a1), so this
+    reads the flag either way: the whole-test reason, or what it uses."""
     from seamspec.core import testview
 
-    assert testview.analyze(code, runner_name).whole == whole
+    view = testview.analyze(code, runner_name)
+    assert (view.whole or (f"it uses {', '.join(sorted(view.outside))}" if view.outside else "")) == whole
+    assert not view.outside or bool(view.outside_lines) != bool(view.whole)  # its lines, or the whole test
 
 
 def test_a_test_with_no_checks_is_shown_in_full(in_repo: Path) -> None:
@@ -806,3 +838,138 @@ def test_a_test_with_no_checks_is_shown_in_full(in_repo: Path) -> None:
     out = runner.invoke(app, ["review"], input="n\ns\n").output
     assert "The full test (check lines are marked >, shown because no checks were recognized):" in out
     assert "       5 |     backoff_delay(1)" in out
+
+
+@pytest.mark.parametrize(
+    ("runner_name", "code", "lines"),
+    [
+        ("pytest", "import subprocess as sp\n\nx = 1\nout = sp.run(['git']).stdout\nassert out\n", [1, 4]),
+        ("pytest", "from subprocess import run, PIPE\n\nx = 1\nrun(['git'], stdout=PIPE)\nassert x\n", [1, 4]),
+        ("pytest", "import os\n\nx = os.getcwd()\nassert os.system('true') == 0\n", [4]),
+        ("pytest", "import os as o\n\nx = 1\nassert o.system('x') == 0\n", [4]),
+        ("pytest", "import subprocess\n\ntry:\n    subprocess.run(\n        ['x'],\n"
+         "        stdout=subprocess.PIPE,\n    )\n"
+         "except subprocess.CalledProcessError:\n    assert 0\n", [1, 4, 5, 6, 7, 8]),
+        ("pytest", "import urllib.request\n\nx = 1\nassert urllib.request.urlopen('u')\n", [1, 4]),
+        ("vitest", "import { execSync as run } from 'child_process';\nconst x = 1;\nexpect(run('l')).toBe(1);\n", [1, 3]),  # noqa: E501
+        ("vitest", "const cp = require('child_process');\nconst x = 1;\nexpect(cp.execSync('ls')).toBe(1);\n", [1, 3]),
+        ("vitest", "import {\n  execSync,\n} from 'child_process';\nconst x = 1;\n"
+         "expect(execSync('l')).toBe(1);\n", [1, 2, 3, 5]),
+        ("vitest", "const r = await fetch(\n  'https://x/)',\n  { method: 'POST' },\n);\n"
+         "expect(r.ok).toBe(true);\n", [1, 2, 3, 4]),
+        ("vitest", "import { execSync } from 'child_process';\ndescribe('d', () => {\n  beforeAll(async () => {\n    execSync('a');\n  });\n"  # noqa: E501
+         "  test.each([1, 2])('x', (n) => {\n    const f = (x) => x;\n    if (n) {\n      execSync('b');\n    }\n    expect(() => execSync('c')).toThrow();\n  });\n});\n", [1, 4, 9, 11]),  # noqa: E501
+        ("vitest", "// We import child_process here\nimport { execSync } from 'child_process';\n"
+         "expect(execSync('l')).toBe(1);\n", [2, 3]),
+        ("vitest", "const h = { Accept: '*/*' };\nconst r = await fetch('u', h);\n/* ok */\nexpect(r).toBe(1);\n", [2]),
+        ("vitest", "function slash() { return /\\//; } fetch('u');\nexpect(1).toBe(1);\n", [1]),
+        ("vitest", "// like src/*\nimport { execSync } from 'child_process';\n"
+         "expect(execSync('l')).toBe(1);\n/* x */\n", [2, 3]),
+        ("vitest", "/* a\n b */ const x = 1;\nconst r = await fetch('u');\nexpect(r.ok).toBe(true);\n", [3]),
+    ],
+)  # fmt: skip
+def test_the_lines_that_reach_outside(runner_name: str, code: str, lines: list[int]) -> None:
+    """ADR-20261208-e4a1: the import, and every expression that uses what it binds, over all its lines."""
+    from seamspec.core import testview
+
+    view = testview.analyze(code, runner_name)
+    assert view.outside_lines == lines and view.whole == ""
+
+
+@pytest.mark.parametrize(
+    ("runner_name", "code"),
+    [
+        ("pytest", "from subprocess import *\nassert run(['true'])\n"),
+        ("pytest", "import os\nsh = os.system\nassert sh('x') == 0\n"),
+        ("pytest", "import subprocess\np = subprocess.Popen(['sh'])\np.communicate(b'x')\nassert p\n"),
+        ("pytest", "import httpx\nc = httpx.Client(base_url='http://test')\nassert c.get('https://x')\n"),
+        ("pytest", "import requests\nwith requests.Session() as s:\n    assert s.post('https://x')\n"),
+        ("pytest", "import subprocess\n\ndef f(sp=subprocess):\n    assert sp.run(['x'])\n"),
+        ("pytest", "import ctypes\nassert ctypes.CDLL(None)['system'](\n    b'x'\n)\n"),
+        ("pytest", "import subprocess\nsh = lambda *a: subprocess.run(a)\nassert sh('x')\n"),
+        ("pytest", "import subprocess\n\ndef sh(*a):\n    subprocess.run(a)\n\ngo = sh\nassert go('x')\n"),
+        ("pytest", "import subprocess\n\nclass R:\n    def __init__(s, *a):\n"
+         "        subprocess.run(a)\n\nassert R('x')\n"),
+        ("vitest", "let cp;\ncp = await import('child_process');\nexpect(cp.execSync('x')).toBe(1);\n"),
+        ("vitest", "const run = promisify(require('child_process').execSync);\nexpect(await run('x')).toBe(1);\n"),
+        ("vitest", "import { spawn } from 'child_process';\nconst p = spawn('sh');\n"
+         "p.stdin.write('x');\nexpect(p).toBe(1);\n"),
+        ("vitest", "import axios from 'axios';\nconst c = axios.create();\nexpect(await c.get('u')).toBe(1);\n"),
+        ("vitest", "import { execSync } from 'child_process';\nfunction sh(a) {\n  return execSync(a);\n}\n"
+         "expect(sh('x')).toBe(1);\n"),
+        ("vitest", "import { execSync } from 'child_process';\nconst sh = (a) => execSync(a);\nexpect(sh('x')).toBe(1);\n"),  # noqa: E501
+        ("vitest", "import { execSync } from 'child_process';\nconst o = {\n  sh(a) {\n    execSync(a);\n"
+         "  },\n};\nexpect(o.sh('x')).toBe(1);\n"),
+        *(
+            ("vitest", f"import {{ execSync }} from 'child_process';\n{helper}\ntest('x', () => {{\n  sh('x');\n  expect(1).toBe(1);\n}});\n")  # noqa: E501
+            for helper in (
+                "function sh(a: string): { out: string } {\n  return { out: execSync(a) };\n}",
+                "function sh<T>(a: string): T {\n  return execSync(a);\n}",
+                "const sh = <T>(a: string) => execSync(a);",
+                "const o = { sh: (a: string) => execSync(a) };",
+                "const o = { sh: function (a) { return execSync(a); } };",
+                "class O { sh = (a) => execSync(a); }",
+                "class O { sh(a): string { if (a) { return execSync(a); } } }",
+                "const sh = vi.fn((a) => execSync(a));",
+                "['x'].forEach((a) => execSync(a));",
+            )
+        ),
+        ("vitest", "const r = await fetch(\n  `u/${`)`}`,\n  { method: 'POST' },\n);\nexpect(r).toBe(1);\n"),
+        ("pytest", "import smtplib\n\n@pytest.mark.parametrize('c', [smtplib.SMTP])\ndef test_x(c):\n    assert c('host')\n"),  # noqa: E501
+        ("pytest", "import subprocess\n\nclass R:\n    def _x(self, *a):\n        subprocess.run(a)\n    go = _x\n\nassert R().go('x')\n"),  # noqa: E501
+        ("vitest", "if (x) /['/]/.test(x); await fetch('u');\nexpect(1).toBe(1);\n"),
+        ("vitest", "import { exec } from 'child_process';\nconst c = exec('node');\nc.stdin.end('x');\nexpect(c).toBe(1);\n"),  # noqa: E501
+        ("vitest", "import http from 'http';\nconst r = http.get('http://x');\nr.write('x');\nexpect(r).toBe(1);\n"),
+        ("vitest", "const send = fetch;\nawait fetch('/a');\nawait send('/b');\nexpect(1).toBe(1);\n"),
+        ("vitest", "const send = fetch;\nexpect(await send('/b')).toBe(1);\n"),
+        ("vitest", "await fetch('/a');\nconst s = globalThis.fetch;\nexpect(await s('/b')).toBe(1);\n"),
+        ("pytest", "import webbrowser\nb = webbrowser.get()\nassert b.open('https://x')\n"),
+        ("vitest", "const ws = new WebSocket('ws://x');\nws.send('x');\nexpect(ws).toBeTruthy();\n"),
+    ],
+)  # fmt: skip
+def test_a_use_that_is_not_a_direct_call_shows_the_whole_test(runner_name: str, code: str) -> None:
+    """Gemini review R14-F02, F03: an alias, a session or a process object is used again on another
+    line, so a list of lines could leave out the one that matters."""
+    from seamspec.core import testview
+
+    view = testview.analyze(code, runner_name)
+    assert view.whole.startswith("it uses ") and view.outside_lines == []
+
+
+def test_calls_to_a_helper_that_reaches_outside_are_listed() -> None:
+    """R14, question 1: `["git", *args]` alone looks like harmless setup; `_git(root, "clone", …)` doesn't."""
+    from seamspec.core import testview
+
+    code = """import subprocess
+
+
+def _git(root, *args):
+    subprocess.run(["git", *args], cwd=root)
+
+
+def _commit(root):
+    _git(root, "commit")
+
+
+class Repo:
+    def push(self):
+        subprocess.run(["git", "push"])
+
+
+def test_x(tmp_path):
+    _commit(tmp_path)
+    _git(
+        tmp_path,
+        "clone",
+    )
+    Repo().push()
+    assert tmp_path.exists()
+"""
+    assert testview.analyze(code, "pytest").outside_lines == [1, 5, 9, 14, 18, 19, 20, 21, 22, 23]
+
+
+def test_a_long_list_of_outside_lines_is_cut_with_a_count(in_repo: Path) -> None:
+    calls = "".join(f"    subprocess.run(['true', '{n}'])\n" for n in range(45))
+    propose(in_repo, code=f"import subprocess\n\n\ndef test_many():\n{calls}    assert True\n")
+    out = runner.invoke(app, ["review"], input="n\ns\n").output
+    assert "… and 6 more line(s) that use it: see the file, or --full" in out
