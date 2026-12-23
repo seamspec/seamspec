@@ -1,0 +1,1023 @@
+"""Keep the project's linters and formatters out of SeamSpec's files (ADR-20261201-7c4e).
+
+A locked rule test is hashed at approval, so a formatter that rewrites it makes SeamSpec refuse the next
+commit as tampering, and a linter that flags it fails CI with no honest fix. `seamspec init` therefore
+excludes `.seamspec` (and, for prettier, the JavaScript runners' harness folders) in every linter and
+formatter the project configures, without asking: it is a condition for SeamSpec to work.
+
+Each edit is one key or one list item, made as text so the person's file keeps its layout, comments and
+order. The edited text is then parsed again (TOML, ini) and must equal the old settings plus exactly the
+new exclusion; otherwise nothing is written and the item says what to add by hand. Nothing inside a
+marked block of another tool (`# <name>:begin` ... `# <name>:end`) is ever edited.
+
+Tools and the file each one actually reads (the first that configures it):
+- ruff: `.ruff.toml`, `ruff.toml`, `pyproject.toml` `[tool.ruff]` → `extend-exclude`
+- black: `pyproject.toml` `[tool.black]` → `extend-exclude` (a regex)
+- isort: `.isort.cfg`, `pyproject.toml` `[tool.isort]`, `setup.cfg`, `tox.ini` → `extend_skip`
+- flake8: `setup.cfg`, `tox.ini`, `.flake8` → `extend-exclude`
+- pylint: `pylintrc`, `.pylintrc`, `pyproject.toml` `[tool.pylint.*]`, `setup.cfg`, `tox.ini` → `ignore-paths`
+- pre-commit: `.pre-commit-config.yaml` → a top-level `exclude:` (only when there is none: hooks get file
+  names, and ruff, black, isort and flake8 apply their own excludes only to folders they walk)
+- prettier: `.prettierignore` (created when prettier is configured and the file doesn't exist)
+- eslint, biome: not edited (their configs are code or JSON); `doctor` reports them.
+"""
+
+from __future__ import annotations
+
+import configparser
+import fnmatch
+import json
+import posixpath
+import re
+import tomllib
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
+
+import pathspec
+
+from ..core.store import atomic_write
+
+SEAMSPEC_DIR = ".seamspec"
+BLACK_PATTERN = r"^/\.seamspec/"
+PYLINT_PATTERN = "(.*/)?[.]seamspec/.*"  # pylint reads it as POSIX and as Windows paths; no backslash needed
+PRECOMMIT_FILES = (".pre-commit-config.yaml", ".pre-commit-config.yml")
+PRETTIER_CONFIGS = (
+    ".prettierrc", ".prettierrc.json", ".prettierrc.json5", ".prettierrc.yaml", ".prettierrc.yml",
+    ".prettierrc.toml", ".prettierrc.js", ".prettierrc.cjs", ".prettierrc.mjs", ".prettierrc.ts",
+    "prettier.config.js", "prettier.config.cjs", "prettier.config.mjs", "prettier.config.ts",
+)  # fmt: skip
+ESLINT_CONFIGS = (
+    "eslint.config.js", "eslint.config.cjs", "eslint.config.mjs", "eslint.config.ts", "eslint.config.cts",
+    "eslint.config.mts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yaml",
+    ".eslintrc.yml", ".eslintignore",
+)  # fmt: skip
+BIOME_CONFIGS = ("biome.json", "biome.jsonc")
+JS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+ONLY_IN_BLOCK = "the only place for it is inside {where}'s marked block, which SeamSpec never edits"
+COMMENT = "SeamSpec: locked rule tests are hashed; a formatter must never rewrite them"
+
+
+@dataclass
+class Exclusion:
+    """One linter or formatter, and what SeamSpec did or would do about it."""
+
+    tool: str
+    path: str  # repo-relative config file
+    status: str  # added | updated | covered | manual
+    line: str = ""  # added/updated: what is written; manual: what to add by hand
+    why: str = ""  # manual: why SeamSpec didn't edit it
+
+
+@dataclass
+class Plan:
+    items: list[Exclusion] = field(default_factory=list)
+    texts: dict[str, str] = field(default_factory=dict)  # rel path -> new text, for added/updated items
+
+    @property
+    def changes(self) -> list[Exclusion]:
+        return [i for i in self.items if i.status in ("added", "updated")]
+
+    @property
+    def problems(self) -> list[Exclusion]:
+        return [i for i in self.items if i.status == "manual"]
+
+
+class _Refused(Exception):
+    """The edit can't be made safely; the message says why."""
+
+
+# --- marked blocks of other tools ------------------------------------------------------------------
+
+_BEGIN = re.compile(r"^[ \t]*#[ \t]*([A-Za-z0-9_.-]+):begin\b", re.MULTILINE)
+
+
+def _blocks(text: str) -> list[tuple[int, int, str]]:
+    """(start, end, name) of each `# <name>:begin` ... `# <name>:end` block, end included."""
+    found = []
+    for m in _BEGIN.finditer(text):
+        end = re.compile(rf"^[ \t]*#[ \t]*{re.escape(m.group(1))}:end\b.*$", re.MULTILINE).search(text, m.end())
+        found.append((m.start(), end.end() if end else len(text), m.group(1)))
+    return found
+
+
+def _in_block(text: str, pos: int) -> str | None:
+    return next((name for start, end, name in _blocks(text) if start <= pos <= end), None)
+
+
+# --- a small TOML scanner: headers, keys and value spans, never changing anything ------------------
+
+_BARE = r"[A-Za-z0-9_-]+"
+_KEYPART = rf"(?:{_BARE}|\"[^\"\n]*\"|'[^'\n]*')"
+_NAME = rf"{_KEYPART}(?:[ \t]*\.[ \t]*{_KEYPART})*"
+_HEADER = re.compile(rf"^[ \t]*\[(\[)?[ \t]*({_NAME})[ \t]*\](?(1)\]|)[ \t]*(#.*)?$", re.MULTILINE)
+
+
+def _dotted(name: str) -> tuple[str, ...]:
+    return tuple(p[1:-1] if p[:1] in "\"'" else p for p in re.findall(_KEYPART, name))
+
+
+@dataclass
+class _Toml:
+    text: str
+    mask: str  # per character: c code, s string, m comment, h header line
+    headers: list[tuple[int, int, tuple[str, ...], bool]]  # (line start, line end, name, array table)
+    top: list[int]  # starts of lines at nesting depth 0, outside strings
+
+
+def _scan_toml(text: str) -> _Toml:
+    mask: list[str] = []
+    headers: list[tuple[int, int, tuple[str, ...], bool]] = []
+    top: list[int] = []
+    i, n, depth, line_start = 0, len(text), 0, True
+    while i < n:
+        if line_start:
+            line_start = False
+            if depth == 0:
+                top.append(i)
+                j = text.find("\n", i)
+                j = n if j < 0 else j
+                m = _HEADER.match(text, i, j)
+                if m:
+                    headers.append((i, j, _dotted(m.group(2)), bool(m.group(1))))
+                    mask.extend("h" * (j - i))
+                    i = j
+                    continue
+        ch = text[i]
+        if ch == "\n":
+            mask.append("c")
+            i += 1
+            line_start = True
+        elif ch == "#":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            mask.extend("m" * (j - i))
+            i = j
+        elif text.startswith(('"""', "'''"), i):
+            quote = text[i : i + 3]
+            j = i + 3
+            while True:
+                k = text.find(quote, j)
+                if k < 0:
+                    raise _Refused("an unterminated multi-line string")
+                if quote == '"""' and _escaped(text, k):
+                    j = k + 1
+                    continue
+                while text.startswith(quote[0], k + 3):  # up to two quotes may end the content
+                    k += 1
+                break
+            mask.extend("s" * (k + 3 - i))
+            i = k + 3
+        elif ch in "\"'":
+            j = i + 1
+            while j < n and text[j] != "\n" and (text[j] != ch or (ch == '"' and _escaped(text, j))):
+                j += 1
+            if j >= n or text[j] != ch:
+                raise _Refused("an unterminated string")
+            mask.extend("s" * (j + 1 - i))
+            i = j + 1
+        else:
+            if ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth = max(depth - 1, 0)
+            mask.append("c")
+            i += 1
+    return _Toml(text, "".join(mask), headers, top)
+
+
+def _escaped(text: str, at: int) -> bool:
+    count, j = 0, at - 1
+    while j >= 0 and text[j] == "\\":
+        count, j = count + 1, j - 1
+    return count % 2 == 1
+
+
+def _table_range(doc: _Toml, table: tuple[str, ...]) -> tuple[int, int, int] | None:
+    """(header start, body start, body end) of the table written with this exact header; () = root."""
+    if not table:
+        first = doc.headers[0][0] if doc.headers else len(doc.text)
+        return 0, 0, first
+    for at, (start, end, name, array) in enumerate(doc.headers):
+        if name == table and not array:
+            body_end = doc.headers[at + 1][0] if at + 1 < len(doc.headers) else len(doc.text)
+            return start, min(end + 1, len(doc.text)), body_end
+    return None
+
+
+def _find_key(doc: _Toml, body: tuple[int, int], keys: tuple[str, ...]) -> tuple[str, int, int] | None:
+    """(key as written, line start, value start) of the first of `keys` set directly in this table body."""
+    names = "|".join(re.escape(k) for k in keys)
+    pattern = re.compile(rf"[ \t]*(?:\"({names})\"|'({names})'|({names}))[ \t]*=[ \t]*")
+    for start in doc.top:
+        if body[0] <= start < body[1] and doc.mask[start : start + 1] in ("c", ""):
+            m = pattern.match(doc.text, start)
+            if m:
+                return next(g for g in m.groups() if g), start, m.end()
+    return None
+
+
+def _value_end(doc: _Toml, start: int) -> int:
+    """End (exclusive) of the value that starts at `start`: an array, or a string."""
+    if doc.text[start : start + 1] == "[":
+        depth = 0
+        for i in range(start, len(doc.text)):
+            if doc.mask[i] != "c":
+                continue
+            if doc.text[i] in "[{":
+                depth += 1
+            elif doc.text[i] in "]}":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+        raise _Refused("an unclosed array")
+    if doc.mask[start : start + 1] == "s":
+        i = start
+        while i < len(doc.mask) and doc.mask[i] == "s":
+            i += 1
+        return i
+    raise _Refused("a value SeamSpec doesn't edit (neither a list nor a string)")
+
+
+def _toml_array_append(doc: _Toml, start: int, end: int, item: str) -> str:
+    """Add `item` (a TOML literal) as the last element of the array at [start, end)."""
+    text, close = doc.text, end - 1
+    j = close - 1
+    while j > start and (text[j].isspace() or doc.mask[j] == "m"):
+        j -= 1
+    multiline = "\n" in text[j:close]
+    if not multiline:
+        if j == start:
+            return text[:close] + item + text[close:]
+        sep = " " if text[j] == "," else ", "
+        return text[: j + 1] + sep + item + text[j + 1 :]
+    line_of_close = text.rfind("\n", 0, close) + 1
+    last_line = text.rfind("\n", 0, j) + 1
+    indent = re.match(r"[ \t]*", text[last_line:]).group(0) if j > start else "    "
+    comma = "" if text[j] in ",[" else ","
+    head = text[: j + 1] + comma + text[j + 1 : line_of_close]
+    return head + f"{indent}{item},\n" + text[line_of_close:]
+
+
+def _toml_string_append(doc: _Toml, start: int, end: int, raw: str) -> str:
+    """Append `raw` regex text to the string at [start, end), escaped for its kind of string."""
+    token = doc.text[start:end]
+    quote = token[:3] if token[:3] in ('"""', "'''") else token[:1]
+    literal = quote[0] == "'"
+    if literal and "'" in raw:
+        raise _Refused("a literal string can't hold this text")
+    body = raw if literal else raw.replace("\\", "\\\\")
+    content = token[len(quote) : len(token) - len(quote)]
+    insert_at = end - len(quote)
+    while len(quote) == 3 and doc.text[insert_at - 1] == quote[0] and insert_at - 1 > start + 2:
+        insert_at -= 1  # content that ends in one or two quote characters
+    verbose = len(quote) == 3 and "\n" in content.lstrip("\n")  # black reads a regex with newlines as verbose
+    # Nothing to match yet (empty, or only comments): a leading `|` would add an empty alternative, which
+    # matches first, at length 0, and black skips nothing on a zero-length match.
+    empty = not (re.sub(r"(?m)#.*$", "", content).strip() if verbose else content)
+    if verbose:
+        body = ("" if content.endswith("\n") else "\n") + ("" if empty else "| ") + body + "\n"
+    else:
+        body = ("" if empty else "|") + body
+    return doc.text[:insert_at] + body + doc.text[insert_at:]
+
+
+def _toml_add_key(doc: _Toml, table: tuple[str, ...], line: str) -> tuple[str, int]:
+    """Add `line` as a new key in `table`: right after its header, or as a new table at the end.
+    Returns the new text and where the added text starts in it."""
+    text = doc.text
+    found = _table_range(doc, table)
+    if found is None:
+        head = text + ("" if text.endswith("\n") or not text else "\n") + ("\n" if text else "")
+        return head + f"[{'.'.join(table)}]\n{line}\n", len(head)
+    _, body_start, body_end = found
+    if not table:  # root table: after the root keys, above the first header, its comments, and any block
+        insert, moved = body_end, True
+        while moved:
+            moved = False
+            for start, end, _name in _blocks(text):
+                if start < insert <= end:
+                    insert, moved = start, True
+            prev = text.rfind("\n", 0, max(insert - 1, 0)) + 1
+            first = prev + len(text[prev:insert]) - len(text[prev:insert].lstrip())
+            if insert > 0 and doc.mask[first : first + 1] == "m":  # a comment line, not `#` inside a string
+                insert, moved = prev, True
+        while insert > 0 and text[:insert].endswith("\n\n"):
+            insert -= 1
+        if insert and not text[:insert].endswith("\n"):
+            return text[:insert] + "\n" + line + "\n" + text[insert:], insert + 1
+        return text[:insert] + line + "\n" + text[insert:], insert
+    if body_start == len(text) and not text.endswith("\n"):
+        return text + "\n" + line + "\n", len(text) + 1
+    return text[:body_start] + line + "\n" + text[body_start:], body_start
+
+
+def _get(data: Any, path: tuple[str, ...]) -> Any:
+    for part in path:
+        if not isinstance(data, dict) or part not in data:
+            return None
+        data = data[part]
+    return data
+
+
+def _with(data: dict, path: tuple[str, ...], value: Any) -> dict:
+    """A deep copy of `data` with `path` set to `value`."""
+    out = json.loads(json.dumps(data, default=str))
+    node = out
+    for part in path[:-1]:
+        node = node.setdefault(part, {})
+    node[path[-1]] = value
+    return out
+
+
+def _same(new_text: str, expected: dict) -> None:
+    try:
+        got = tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise _Refused(f"the edit wouldn't be valid TOML ({exc})") from None
+    if json.loads(json.dumps(got, default=str)) != expected:
+        raise _Refused("the edit would change more than the exclusion")
+
+
+@dataclass
+class _TomlSpec:
+    """Where one tool keeps an exclusion list (or regex) in a TOML file."""
+
+    tables: tuple[tuple[str, ...], ...]  # the tool's settings tables; the first is used when none exists
+    add_key: str  # the key SeamSpec adds
+    keys: tuple[str, ...]  # spellings of that key the tool accepts
+    item: str  # the list item, or the regex text to append
+    regex: bool = False  # True: the value is one regex string (black), not a list
+
+
+def _toml_edit(text: str, spec: _TomlSpec, root_level: bool = False) -> tuple[str, str, str]:
+    """(status, new text, what was written) for adding the exclusion to this TOML text."""
+    data = tomllib.loads(text)
+    doc = _scan_toml(text)
+    candidates = ((),) if root_level else spec.tables
+    table = next((t for t in candidates if _table_range(doc, t) is not None), candidates[0])
+    path_prefix = table
+    found = _table_range(doc, table)
+    key = None
+    if found is not None:
+        key = _find_key(doc, (found[1], found[2]), spec.keys)
+        # A root key is checked where it lands (below), unless the block never closes: then all of it is the block's.
+        in_block = _in_block(text, found[0] if table else len(text))
+        if key is None and (where := in_block):
+            raise _Refused(f"its settings are inside {where}'s marked block, which SeamSpec never edits")
+    elif table and _get(data, table) is not None:
+        # the table exists only through dotted keys or a parent's inline table: don't guess where
+        if not all(isinstance(v, dict) for v in _get(data, table).values()):
+            raise _Refused(f"[{'.'.join(table)}] isn't written as its own table")
+    if key is None:
+        value = f"'{spec.item}'" if spec.regex else f'["{spec.item}"]'
+        line = f"{spec.add_key} = {value}"
+        new, at = _toml_add_key(doc, table, line)
+        if where := _in_block(new, at):
+            raise _Refused(ONLY_IN_BLOCK.format(where=where))
+        expected = _with(data, (*path_prefix, spec.add_key), spec.item if spec.regex else [spec.item])
+        _same(new, expected)
+        return "added", new, line
+    written, line_start, value_start = key
+    if where := _in_block(text, line_start):
+        raise _Refused(f"its {written} is inside {where}'s marked block, which SeamSpec never edits")
+    end = _value_end(doc, value_start)
+    old = _get(data, (*path_prefix, written))
+    if spec.regex:
+        if not isinstance(old, str):
+            raise _Refused(f"{written} isn't a string")
+        new = _toml_string_append(doc, value_start, end, spec.item)
+        got = _get(tomllib.loads(new), (*path_prefix, written))
+        if not isinstance(got, str) or not got.startswith(old) or not _black_covers(got):
+            raise _Refused(f"appending to {written} wouldn't give a working pattern")
+        expected = _with(data, (*path_prefix, written), got)
+        _same(new, expected)
+        return "updated", new, f"{written}: added {spec.item!r} to the pattern"
+    if not isinstance(old, list):
+        raise _Refused(f"{written} isn't a list")
+    new = _toml_array_append(doc, value_start, end, f'"{spec.item}"')
+    _same(new, _with(data, (*path_prefix, written), [*old, spec.item]))
+    return "updated", new, f'{written}: added "{spec.item}"'
+
+
+# --- ini files (setup.cfg, tox.ini, .flake8, .isort.cfg, pylintrc) -----------------------------------
+
+
+def _ini_parse(text: str, inline: bool = False) -> configparser.RawConfigParser:
+    """`inline`: `#` or `;` after whitespace starts a comment, as pylint reads it (flake8 and isort don't)."""
+    prefixes = ("#", ";") if inline else None
+    parser = configparser.RawConfigParser(interpolation=None, strict=False, inline_comment_prefixes=prefixes)
+    parser.optionxform = str  # type: ignore[assignment,method-assign]
+    parser.read_string(text)
+    return parser
+
+
+def _ini_dump(parser: configparser.RawConfigParser) -> dict[str, dict[str, str]]:
+    return {s: dict(parser.items(s, raw=True)) for s in parser.sections()}
+
+
+_INLINE_COMMENT = re.compile(r"[ \t]+[#;].*$")
+
+
+def _ini_edit(
+    text: str, section: str, add_key: str, keys: tuple[str, ...], item: str, split: Callable[[str], list[str]],
+    inline: bool = False,
+) -> tuple[str, str, str]:  # fmt: skip
+    """(status, new text, what was written): add `item` to `section`'s list in this ini text. An inline
+    comment stays at the end of its line; the item goes before it. The list is compared as a set: these
+    are exclusions, and where an item sits among the others changes nothing."""
+    parse = lambda t: _ini_dump(_ini_parse(t, inline))  # noqa: E731
+    old = parse(text)
+    lines = text.splitlines(keepends=True)
+    header = re.compile(rf"^\[{re.escape(section)}\][ \t]*$")
+    any_header = re.compile(r"^\[[^\]]+\]")
+    try:
+        at = next(i for i, ln in enumerate(lines) if header.match(ln.rstrip("\r\n")))
+    except StopIteration:
+        raise _Refused(f"no [{section}] section") from None
+    offset = sum(len(ln) for ln in lines[: at + 1])
+    if where := _in_block(text, offset - 1):
+        raise _Refused(f"its [{section}] section is inside {where}'s marked block, which SeamSpec never edits")
+    end = next((i for i in range(at + 1, len(lines)) if any_header.match(lines[i])), len(lines))
+    key_re = re.compile(rf"^({'|'.join(re.escape(k) for k in keys)})[ \t]*[=:]")
+    key_at = next((i for i in range(at + 1, end) if key_re.match(lines[i])), None)
+    if key_at is None:
+        line = f"{add_key} = {item}"
+        new_lines = [*lines[: at + 1], line + "\n", *lines[at + 1 :]]
+        if not lines[at].endswith("\n"):
+            new_lines[at] = lines[at] + "\n"
+        new = "".join(new_lines)
+        expected = json.loads(json.dumps(old))
+        expected[section][add_key] = item
+        if parse(new) != expected:
+            raise _Refused("the edit would change more than the exclusion")
+        return "added", new, line
+    key_match = key_re.match(lines[key_at])
+    written = key_match.group(1)
+    if where := _in_block(text, sum(len(ln) for ln in lines[:key_at])):
+        raise _Refused(f"its {written} is inside {where}'s marked block, which SeamSpec never edits")
+    last = key_at
+    for i in range(key_at + 1, end):
+        if lines[i].strip() and lines[i][:1] in " \t" and not lines[i].lstrip().startswith(("#", ";")):
+            last = i
+        elif lines[i].strip():
+            break
+    full = lines[last].rstrip("\r\n")
+    eol = lines[last][len(full) :]
+    value_from = key_match.end() if last == key_at else 0
+    comment = _INLINE_COMMENT.search(full, value_from)
+    body = full[: comment.start()] if comment else full
+    tail = comment.group(0) if comment else ""
+    value_part = body[value_from:]
+    if last == key_at and not value_part.strip():
+        new_body = body.rstrip() + " " + item + tail
+    elif last == key_at:
+        new_body = body.rstrip() + ("" if body.rstrip().endswith(",") else ",") + item + tail
+    else:  # one item per line: the new one gets its own line, indented like the others
+        indent = re.match(r"[ \t]*", body).group(0)
+        sep = "" if body.rstrip().endswith(",") else ","
+        new_body = body.rstrip() + sep + tail + (eol or "\n") + indent + item
+    new = "".join([*lines[:last], new_body + (eol or "\n"), *lines[last + 1 :]])
+    parsed = parse(new)
+    expected = json.loads(json.dumps(old))
+    if sorted(split(parsed.get(section, {}).get(written, ""))) != sorted([*split(old[section][written]), item]):
+        raise _Refused("the edit wouldn't add exactly one item")
+    expected[section][written] = parsed[section][written]
+    if parsed != expected:
+        raise _Refused("the edit would change more than the exclusion")
+    return "updated", new, f"{written}: added {item}"
+
+
+def _split_csv_ws(value: str) -> list[str]:  # flake8: commas and whitespace
+    return [p for p in re.split(r"[,\s]+", value) if p]
+
+
+def _split_csv_lines(value: str) -> list[str]:  # isort: commas and line breaks
+    return [p.strip() for p in re.split(r"[,\n]", value) if p.strip()]
+
+
+def _split_csv(value: str) -> list[str]:  # pylint: commas only
+    return [p.strip() for p in value.split(",") if p.strip()]
+
+
+# --- does an existing setting already cover .seamspec? ----------------------------------------------
+
+
+# Each tool matches in its own way, so each check follows that tool's source (Gemini, I13-F08). Covering only
+# `.seamspec/tests` isn't enough: proposed and retired tests sit beside it.
+_SAMPLES = [f"{SEAMSPEC_DIR}/{p}/test_inv_1.py" for p in ("tests", "proposed/inv_1", "retired/inv_1")]
+
+
+def _skips_all(skips: Callable[[str], bool]) -> bool:
+    """The tool skips the folder itself (so never looks inside), or every test in it."""
+    return skips(SEAMSPEC_DIR) or all(skips(p) for p in _SAMPLES)
+
+
+def _ruff_covers(patterns: list[str]) -> bool:
+    for raw in patterns:
+        p = str(raw).strip()
+        for prefix in ("./", "**/"):
+            p = p.removeprefix(prefix)
+        for suffix in ("/**", "/*", "/"):
+            p = p.removesuffix(suffix)
+        if p and fnmatch.fnmatchcase(SEAMSPEC_DIR, p):
+            return True
+    return False
+
+
+def _black_covers(pattern: str) -> bool:
+    """As black decides (`_path_is_excluded`): the first match must be non-empty; a zero-length one skips nothing."""
+    try:
+        regex = re.compile(("(?x)" if "\n" in pattern else "") + pattern)
+    except re.error:
+        return False
+    found = [regex.search(p) for p in ("/.seamspec/", "/.seamspec/tests/test_inv_1.py")]
+    return all(m is not None and m.group(0) for m in found)
+
+
+def _isort_covers(skip: list[str], globs: list[str]) -> bool:
+    """isort's `is_skipped`: `skip` is a folder name or a path; a `skip_glob` is matched as written, against
+    the path with and without a leading `/`, so `./.seamspec` and `.seamspec/` match nothing."""
+    if any(posixpath.normpath(str(s)) == SEAMSPEC_DIR for s in skip):
+        return True
+    return _skips_all(lambda path: any(fnmatch.fnmatchcase(p, str(g)) for g in globs for p in (path, f"/{path}")))
+
+
+def _flake8_covers(patterns: list[str], root: Path) -> bool:
+    """flake8's `matches_filename`: a pattern with a `/` is made absolute first, so `**/.seamspec` needs a
+    folder in between; one without is matched against the name alone too."""
+    base = root.resolve().as_posix()
+    full = [(posixpath.abspath(posixpath.join(base, p)) if "/" in p or p == "." else p).rstrip("/") for p in patterns]
+    return _skips_all(
+        lambda path: any(fnmatch.fnmatchcase(p, g) for g in full for p in (posixpath.basename(path), f"{base}/{path}"))
+    )
+
+
+def _pylint_covers(patterns: list[str]) -> bool:
+    """pylint's `_regexp_paths_csv_transfomer`: each pattern goes through `PureWindowsPath`, both ways round
+    (which is why `\\.` doesn't work there and `[.]` does)."""
+    found = []
+    for p in patterns:
+        path = PureWindowsPath(p)
+        try:
+            found.append(re.compile(str(path).replace("\\", "\\\\") + "|" + path.as_posix()))
+        except re.error:
+            continue
+    return _skips_all(lambda path: any(regex.match(path) for regex in found))
+
+
+# --- one function per tool ---------------------------------------------------------------------------
+
+
+def _list(value: Any) -> list:
+    """A TOML list setting; anything else (e.g. a string where the tool wants a list) counts as unset."""
+    return value if isinstance(value, list) else []
+
+
+def _read(root: Path, rel: str, texts: dict[str, str]) -> str | None:
+    if rel in texts:
+        return texts[rel]
+    try:
+        return (root / rel).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _toml_tool(
+    root: Path, texts: dict[str, str], tool: str, files: tuple[tuple[str, tuple[str, ...] | None], ...],
+    spec: _TomlSpec, covered: Callable[[dict], bool], hand: str,
+) -> Exclusion | None:  # fmt: skip
+    """`files`: (path, root table that must exist to count as configured, or None = the file alone counts)."""
+    for rel, marker in files:
+        text = _read(root, rel, texts)
+        if text is None:
+            continue
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            if marker is None or f"[{'.'.join(marker)}" in text:
+                return Exclusion(tool, rel, "manual", hand, f"the file isn't valid TOML ({exc})")
+            continue
+        settings = data if marker is None else _get(data, marker)
+        if settings is None:
+            continue
+        if covered(settings if isinstance(settings, dict) else {}):
+            return Exclusion(tool, rel, "covered")
+        try:
+            status, new, line = _toml_edit(text, spec, root_level=marker is None)
+        except (_Refused, tomllib.TOMLDecodeError) as exc:
+            return Exclusion(tool, rel, "manual", hand, str(exc))
+        texts[rel] = new
+        return Exclusion(tool, rel, status, line)
+    return None
+
+
+def _ini_tool(
+    root: Path, texts: dict[str, str], tool: str, files: tuple[tuple[str, tuple[str, ...]], ...],
+    add_key: str, keys: tuple[str, ...], item: str, split: Callable[[str], list[str]],
+    covered: Callable[[dict[str, str]], bool], hand: str, always: bool = False, inline: bool = False,
+    read: tuple[str, ...] | None = None,
+) -> Exclusion | None:  # fmt: skip
+    """`files`: (path, sections that configure the tool). `always`: the file configures it even without them.
+    `inline`: the tool reads `#`/`;` after whitespace as a comment (pylint). `read`: the sections whose options
+    count, in the order the tool applies them (default: the ones that configure it)."""
+    for rel, sections in files:
+        text = _read(root, rel, texts)
+        if text is None:
+            continue
+        try:
+            parser = _ini_parse(text, inline)
+        except configparser.Error as exc:
+            return Exclusion(tool, rel, "manual", hand, f"the file can't be read as ini ({type(exc).__name__})")
+        present = [s for s in sections if parser.has_section(s)]
+        if not present and not always:
+            continue
+        merged: dict[str, str] = {}
+        for s in present if read is None else read:
+            merged.update(dict(parser.items(s, raw=True)))
+        if covered(merged):
+            return Exclusion(tool, rel, "covered")
+        section = present[0] if present else sections[0]
+        try:
+            if not present:
+                if where := _in_block(text, len(text)):
+                    raise _Refused(ONLY_IN_BLOCK.format(where=where))
+                text = text + ("" if text.endswith("\n") or not text else "\n") + f"[{section}]\n"
+            status, new, line = _ini_edit(text, section, add_key, keys, item, split, inline)
+        except (_Refused, configparser.Error) as exc:
+            return Exclusion(tool, rel, "manual", hand, str(exc))
+        texts[rel] = new
+        return Exclusion(tool, rel, "added" if not present else status, line)
+    return None
+
+
+def _declared(root: Path, texts: dict[str, str], package: str) -> bool:
+    """Is `package` a dependency in pyproject.toml (project, optional, dependency groups, uv's dev list)?"""
+    try:
+        data = tomllib.loads(_read(root, "pyproject.toml", texts) or "")
+    except tomllib.TOMLDecodeError:
+        return False
+    project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    lists = [project.get("dependencies"), _get(data, ("tool", "uv", "dev-dependencies"))]
+    for groups in (project.get("optional-dependencies"), data.get("dependency-groups")):
+        lists += list(groups.values()) if isinstance(groups, dict) else []
+    names = {m.group(0).lower().replace("_", "-") for req in (x for lst in lists for x in _list(lst))
+             if isinstance(req, str) and (m := re.match(r"[A-Za-z0-9._-]+", req.strip()))}  # fmt: skip
+    return package in names
+
+
+def _unconfigured(root: Path, texts: dict[str, str], tool: str, where: str) -> Exclusion | None:
+    """A tool the project depends on but hasn't configured still checks `.seamspec/` with its defaults.
+    SeamSpec doesn't create its settings (ruff would stop reading a parent folder's or the person's own
+    settings, black its user-level ones): it says what to add."""
+    if not _declared(root, texts, tool):
+        return None
+    why = f"{tool} is a dependency with no settings here, so it checks SeamSpec's files"
+    return Exclusion(tool, "pyproject.toml", "manual", where, why)
+
+
+def _ruff(root: Path, texts: dict[str, str]) -> Exclusion | None:
+    def covered(s: dict) -> bool:
+        return _ruff_covers([*_list(s.get("exclude")), *_list(s.get("extend-exclude"))])
+
+    spec = _TomlSpec((("tool", "ruff"),), "extend-exclude", ("extend-exclude",), SEAMSPEC_DIR)
+    hand = 'extend-exclude = [".seamspec"]'
+    for rel in (".ruff.toml", "ruff.toml"):
+        if (rel in texts) or (root / rel).is_file():
+            return _toml_tool(root, texts, "ruff", ((rel, None),), spec, covered, hand)
+    found = _toml_tool(root, texts, "ruff", (("pyproject.toml", ("tool", "ruff")),), spec, covered,
+                       f"{hand} under [tool.ruff]")  # fmt: skip
+    if found is not None:
+        return found
+    for folder in root.resolve().parents:  # ruff uses the nearest settings above, if any: not ours to judge
+        if any((folder / n).is_file() for n in (".ruff.toml", "ruff.toml")) or "[tool.ruff" in (
+            _read(folder, "pyproject.toml", {}) or ""
+        ):
+            return None
+    return _unconfigured(root, texts, "ruff", f"[tool.ruff] with {hand} to pyproject.toml")
+
+
+def _black(root: Path, texts: dict[str, str]) -> Exclusion | None:
+    def covered(s: dict) -> bool:
+        keys = ("exclude", "extend-exclude", "extend_exclude", "force-exclude", "force_exclude")
+        return any(isinstance(s.get(k), str) and _black_covers(s[k]) for k in keys)
+
+    spec = _TomlSpec((("tool", "black"),), "extend-exclude", ("extend-exclude", "extend_exclude"), BLACK_PATTERN, True)
+    hand = f"extend-exclude = '{BLACK_PATTERN}'"
+    found = _toml_tool(root, texts, "black", (("pyproject.toml", ("tool", "black")),), spec, covered,
+                       f"{hand} under [tool.black] (or `|{BLACK_PATTERN}` added to it)")  # fmt: skip
+    return found or _unconfigured(root, texts, "black", f"[tool.black] with {hand} to pyproject.toml")
+
+
+def _isort(root: Path, texts: dict[str, str]) -> Exclusion | None:
+    def covered_toml(s: dict) -> bool:
+        get = lambda *ks: [v for k in ks for v in _list(s.get(k))]  # noqa: E731
+        return _isort_covers(get("skip", "extend_skip", "extend-skip"), get("skip_glob", "extend_skip_glob"))
+
+    def covered_ini(s: dict[str, str]) -> bool:
+        get = lambda *ks: [v for k in ks for v in _split_csv_lines(s.get(k, ""))]  # noqa: E731
+        return _isort_covers(get("skip", "extend_skip", "extend-skip"), get("skip_glob", "extend_skip_glob"))
+
+    hand = 'extend_skip = .seamspec (or [".seamspec"] in pyproject.toml)'
+    order: list[tuple[str, str, tuple[str, ...]]] = [
+        (".isort.cfg", "ini", ("settings", "isort")),
+        ("pyproject.toml", "toml", ("tool", "isort")),
+        ("setup.cfg", "ini", ("isort", "tool:isort")),
+        ("tox.ini", "ini", ("isort", "tool:isort")),
+    ]
+    for rel, kind, where in order:
+        text = _read(root, rel, texts)
+        if text is None:
+            continue
+        if kind == "toml":
+            spec = _TomlSpec((where,), "extend_skip", ("extend_skip", "extend-skip"), SEAMSPEC_DIR)
+            found = _toml_tool(root, texts, "isort", ((rel, where),), spec, covered_toml, hand)
+        else:
+            keys = ("extend_skip", "extend-skip")
+            found = _ini_tool(root, texts, "isort", ((rel, where),), "extend_skip", keys, SEAMSPEC_DIR,
+                              _split_csv_lines, covered_ini, hand, always=rel == ".isort.cfg")  # fmt: skip
+        if found is not None:
+            return found
+    return None
+
+
+def _flake8(root: Path, texts: dict[str, str]) -> Exclusion | None:
+    def covered(s: dict[str, str]) -> bool:
+        keys = ("exclude", "extend-exclude", "extend_exclude")
+        return _flake8_covers([p for k in keys for p in _split_csv_ws(s.get(k, ""))], root)
+
+    files = (("setup.cfg", ("flake8",)), ("tox.ini", ("flake8",)), (".flake8", ("flake8",)))
+    return _ini_tool(root, texts, "flake8", files, "extend-exclude", ("extend-exclude", "extend_exclude"),
+                     SEAMSPEC_DIR, _split_csv_ws, covered, "extend-exclude = .seamspec under [flake8]")  # fmt: skip
+
+
+PYLINT_MAIN = ("main", "MAIN", "master", "MASTER")
+
+
+def _pylint_table(settings: dict) -> tuple[str, ...] | None:
+    """Where pylint's ignore-paths belongs in `[tool.pylint]` settings. pylint reads options set straight
+    under `[tool.pylint]` and in every section alike, whatever the section's name, and a later one replaces an
+    earlier one. So an existing ignore-paths is extended where it is (None: it is set in two places), and a
+    new one goes beside the other options: `[tool.pylint.main]` if that exists, else `[tool.pylint]` if
+    options sit there."""
+    base = ("tool", "pylint")
+    places = [base] if "ignore-paths" in settings else []
+    places += [(*base, k) for k, v in settings.items() if isinstance(v, dict) and "ignore-paths" in v]
+    if len(places) > 1:
+        return None
+    if places:
+        return places[0]
+    sub_main = next((k for k in PYLINT_MAIN if isinstance(settings.get(k), dict)), None)
+    if sub_main:
+        return (*base, sub_main)
+    return base if any(not isinstance(v, dict) for v in settings.values()) else (*base, "main")
+
+
+def _pylint_ini(root: Path, texts: dict[str, str], rel: str, prefix: str, hand: str) -> Exclusion | None:
+    """pylint in an ini file: every section (that starts with `prefix`) counts, and the last one to set an
+    option wins, so ignore-paths is extended where it takes effect."""
+    try:
+        parser = _ini_parse(_read(root, rel, texts) or "", inline=True)
+    except configparser.Error as exc:
+        if prefix:
+            return None  # setup.cfg and tox.ini: nothing says pylint is set up there
+        return Exclusion("pylint", rel, "manual", hand, f"the file can't be read as ini ({type(exc).__name__})")
+    read = tuple(s for s in parser.sections() if s.startswith(prefix))
+    if prefix and not read:
+        return None
+    set_in = [s for s in read if parser.has_option(s, "ignore-paths")]
+    mains = [f"{prefix}{name}" for name in ("MAIN", "MASTER", "main", "master")]
+    if prefix:
+        mains = [f"{prefix}{name}" for name in PYLINT_MAIN]
+
+    def covered(s: dict[str, str]) -> bool:
+        return SEAMSPEC_DIR in _split_csv(s.get("ignore", "")) or _pylint_covers(_split_csv(s.get("ignore-paths", "")))
+
+    return _ini_tool(root, texts, "pylint", ((rel, (*set_in[-1:], *mains)),), "ignore-paths", ("ignore-paths",),
+                     PYLINT_PATTERN, _split_csv, covered, hand, always=True, inline=True, read=read)  # fmt: skip
+
+
+def _pylint(root: Path, texts: dict[str, str]) -> Exclusion | None:
+    def covered(s: dict) -> bool:
+        merged: dict[str, Any] = {}
+        for key, value in s.items():  # in the file's order: a later one wins
+            merged.update(value if isinstance(value, dict) else {key: value})
+
+        def items(key: str) -> list[str]:  # pylint joins a list with commas, then splits it
+            value = merged.get(key) or ""
+            return _split_csv(value if isinstance(value, str) else ",".join(str(v) for v in _list(value)))
+
+        return SEAMSPEC_DIR in items("ignore") or _pylint_covers(items("ignore-paths"))
+
+    hand = f"ignore-paths = {PYLINT_PATTERN} in pylint's [MAIN] settings"
+    for rel in ("pylintrc", ".pylintrc"):
+        if _read(root, rel, texts) is not None:
+            return _pylint_ini(root, texts, rel, "", hand)
+    text = _read(root, "pyproject.toml", texts)
+    try:
+        settings = _get(tomllib.loads(text), ("tool", "pylint")) if text is not None else None
+    except tomllib.TOMLDecodeError:
+        settings = {}  # _toml_tool reports it
+    if isinstance(settings, dict):
+        table = _pylint_table(settings)
+        if table is None:
+            return Exclusion("pylint", "pyproject.toml", "manual", f"{hand} (one place)",
+                             "ignore-paths is set both in [tool.pylint] and in a section under it")  # fmt: skip
+        spec = _TomlSpec((table,), "ignore-paths", ("ignore-paths",), PYLINT_PATTERN)
+        found = _toml_tool(root, texts, "pylint", (("pyproject.toml", ("tool", "pylint")),), spec, covered, hand)
+        if found is not None:
+            return found
+    for rel in ("setup.cfg", "tox.ini"):
+        if _read(root, rel, texts) is None:
+            continue
+        found = _pylint_ini(root, texts, rel, "pylint.", hand)
+        if found is not None:
+            return found
+    return None
+
+
+_YAML_EXCLUDE = re.compile(r"^exclude[ \t]*:[ \t]*(.*)$", re.MULTILINE)
+_YAML_TOP_KEY = re.compile(r"^[A-Za-z_][\w-]*[ \t]*:", re.MULTILINE)
+
+
+_YAML_ESCAPES = {
+    "0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r",
+    "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": " ", "P": " ",
+}  # fmt: skip
+_YAML_HEX = {"x": 2, "u": 4, "U": 8}
+_YAML_COMMENT = r"(?:[ \t]+#.*)?$"
+
+
+def _yaml_unescape(inner: str) -> str | None:
+    """A double-quoted YAML scalar's escapes (YAML 1.1/1.2, as PyYAML reads them); None for any other."""
+    out, i = [], 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        nxt = inner[i + 1 : i + 2]
+        if nxt in _YAML_ESCAPES:
+            out.append(_YAML_ESCAPES[nxt])
+            i += 2
+            continue
+        digits = inner[i + 2 : i + 2 + _YAML_HEX.get(nxt, 0)]
+        if nxt not in _YAML_HEX or len(digits) != _YAML_HEX[nxt] or not re.fullmatch(r"[0-9A-Fa-f]+", digits):
+            return None
+        if int(digits, 16) > 0x10FFFF:
+            return None
+        out.append(chr(int(digits, 16)))
+        i += 2 + len(digits)
+    return "".join(out)
+
+
+def _yaml_scalar(raw: str) -> str | None:
+    """A one-line YAML scalar as pre-commit would read it, or None when it isn't one SeamSpec can read."""
+    raw = raw.strip()
+    if m := re.match(rf"'((?:[^']|'')*)'{_YAML_COMMENT}", raw):
+        return m.group(1).replace("''", "'")
+    if m := re.match(rf'"((?:[^"\\]|\\.)*)"{_YAML_COMMENT}', raw):
+        return _yaml_unescape(m.group(1))
+    if raw and raw[0] not in "|>&*!{['\"%@`#":
+        value = re.sub(r"[ \t]+#.*$", "", raw)
+        return value if value and not re.search(r":[ \t]|:$", value) else None
+    return None
+
+
+def _precommit(root: Path, texts: dict[str, str], harness_dirs: list[str]) -> Exclusion | None:
+    paths = [SEAMSPEC_DIR, *harness_dirs]
+    pattern = "^" + (re.escape(paths[0]) + "/" if len(paths) == 1 else "(" + "|".join(map(re.escape, paths)) + ")/")
+    line = f"exclude: '{pattern}'"
+    samples = [f"{p}/test_inv_1.py" for p in paths]
+    for rel in PRECOMMIT_FILES:
+        text = _read(root, rel, texts)
+        if text is None:
+            continue
+        found = _YAML_EXCLUDE.search(text)
+        if found:
+            value = _yaml_scalar(found.group(1))
+            try:
+                ok = value is not None and all(re.search(value, s) for s in samples)
+            except re.error:
+                ok = False
+            if ok:
+                return Exclusion("pre-commit", rel, "covered")
+            why = ("its top-level exclude: doesn't cover them" if value is not None
+                   else "its top-level exclude: is written in a form SeamSpec doesn't read")  # fmt: skip
+            hand = f"make the top-level exclude: also match {', '.join(p + '/' for p in paths)}"
+            return Exclusion("pre-commit", rel, "manual", hand, why)
+        first = _YAML_TOP_KEY.search(text)
+        if first is None or (where := _in_block(text, first.start())):
+            why = "no top-level key to put it next to" if first is None else f"inside {where}'s marked block"
+            return Exclusion("pre-commit", rel, "manual", f"{line} (a top-level key)", why)
+        new = text[: first.start()] + line + "\n" + text[first.start() :]
+        texts[rel] = new
+        return Exclusion("pre-commit", rel, "added", line)
+    return None
+
+
+def _package_json(root: Path) -> dict:
+    try:
+        data = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _uses(root: Path, configs: tuple[str, ...], package: str, key: str | None = None) -> str | None:
+    """The config file (or package.json) that shows the project uses this JS tool, if any."""
+    for rel in configs:
+        if (root / rel).is_file():
+            return rel
+    data = _package_json(root)
+    deps = {name for k in ("dependencies", "devDependencies") if isinstance(data.get(k), dict) for name in data[k]}
+    return "package.json" if package in deps or (key and key in data) else None
+
+
+def _prettier(root: Path, texts: dict[str, str], harness_dirs: list[str]) -> Exclusion | None:
+    if _uses(root, PRETTIER_CONFIGS, "prettier", "prettier") is None:
+        return None
+    rel = ".prettierignore"
+    wanted = [f"{SEAMSPEC_DIR}/", *(d.rstrip("/") + "/" for d in harness_dirs)]
+    text = _read(root, rel, texts)
+    if text is None:
+        new = f"# {COMMENT}\n" + "".join(f"{w}\n" for w in wanted)
+        texts[rel] = new
+        return Exclusion("prettier", rel, "added", ", ".join(wanted))
+    spec = pathspec.GitIgnoreSpec.from_lines(text.splitlines())
+    # Every kind of file prettier formats that SeamSpec keeps there, not only the tests: a reformatted runner
+    # config fails its fingerprint, and records are SeamSpec's to write.
+    probes = ("inv_1.test.ts", "tests/inv_1.test.js", "invariants/inv_1.json", "adrs/ADR-1.md", "vitest.config.mjs")
+    missing = [w for w in wanted if not all(spec.match_file(w + probe) for probe in probes)]
+    if not missing:
+        return Exclusion("prettier", rel, "covered")
+    tail = "" if text.endswith("\n") or not text else "\n"
+    texts[rel] = text + tail + f"# {COMMENT}\n" + "".join(f"{m}\n" for m in missing)
+    return Exclusion("prettier", rel, "updated", ", ".join(missing))
+
+
+def _js_notes(root: Path, harness_dirs: list[str]) -> list[Exclusion]:
+    """eslint and biome: never edited. Covered when their config names every folder to skip (`.seamspec`
+    and each JavaScript harness folder): a text check, since their configs can be code."""
+    out = []
+    names = [SEAMSPEC_DIR, *(d.rstrip("/") for d in harness_dirs)]
+    folders = ", ".join(n + "/" for n in names)
+    for tool, configs, package, key in (("eslint", ESLINT_CONFIGS, "eslint", "eslintConfig"),
+                                        ("biome", BIOME_CONFIGS, "@biomejs/biome", None)):  # fmt: skip
+        rel = _uses(root, configs, package, key)
+        if rel is None:
+            continue
+        texts = [_read(root, c, {}) or "" for c in configs if (root / c).is_file()]
+        if key and key in (pkg := _package_json(root)):
+            texts.append(json.dumps(pkg[key]))
+        if any(all(n in t for n in names) for t in texts):
+            out.append(Exclusion(tool, rel, "covered"))
+        else:
+            hand = f"ignore {folders} in its config" + (" (`ignores` in eslint.config.*)" if tool == "eslint" else
+                                                        " (`files.includes` with `!` entries)")  # fmt: skip
+            out.append(Exclusion(tool, rel, "manual", hand, "SeamSpec doesn't edit its config"))
+    return out
+
+
+def js_harness_dirs(runners: dict[str, Any]) -> list[str]:
+    """Harness folders of JavaScript runners outside `.seamspec/` (vitest's `tests/seamspec`)."""
+    out = []
+    for runner in runners.values():
+        folder = str(getattr(runner, "harness_dir", "")).strip().strip("/")
+        folder = PurePosixPath(folder).as_posix() if folder else ""  # "./tests/seamspec" → "tests/seamspec"
+        folder = "" if folder == "." else folder
+        name = str(getattr(runner, "filename", ""))
+        outside = folder and not (folder + "/").startswith(SEAMSPEC_DIR + "/")
+        if outside and name.endswith(JS_SUFFIXES) and folder not in out:
+            out.append(folder)
+    return out
+
+
+def plan(root: Path, runners: dict[str, Any] | None = None) -> Plan:
+    """What `seamspec init` would change, and what `doctor` reports. Reads only."""
+    texts: dict[str, str] = {}
+    harness_dirs = js_harness_dirs(runners or {})
+    out = Plan(texts=texts)
+    for check in (_ruff, _black, _isort, _flake8, _pylint):
+        found = check(root, texts)
+        if found is not None:
+            out.items.append(found)
+    for found in (_precommit(root, texts, harness_dirs), _prettier(root, texts, harness_dirs)):
+        if found is not None:
+            out.items.append(found)
+    out.items.extend(_js_notes(root, harness_dirs))
+    return out
+
+
+def apply(root: Path, planned: Plan) -> None:
+    """Write the planned files, each in one step (`atomic_write`), keeping the file's line endings. Each was
+    checked when it was planned."""
+    for rel, text in planned.texts.items():
+        path = root / rel
+        try:
+            crlf = b"\r\n" in path.read_bytes()
+        except FileNotFoundError:
+            crlf = False
+        atomic_write(path, text, newline="\r\n" if crlf else "\n")

@@ -22,7 +22,7 @@ from .core.root import RootNotFound, find_root
 from .core.scope import matches
 from .core.store import RecordError, Store, atomic_write
 from .installers import ci as ci_installer
-from .installers import claude_plugin, scaffold
+from .installers import claude_plugin, lint_exclusions, scaffold
 from .installers import hosts as host_installer
 from .installers.directive import DirectiveError
 
@@ -323,9 +323,35 @@ def init(
         typer.echo("  note: not a git repository; SeamSpec's checks compare against git HEAD.")
     if warning := lifecycle.identity_warning(lifecycle.approver_identity(Store(root))):
         typer.echo(f"  note: {warning}")
+    _init_lint(root)
     _init_ci(root, report.mode, ci)
     _init_plugin(root, plugin, plugin_scope)
     _init_hosts(root, hosts)
+
+
+def _init_lint(root: Path) -> None:
+    """Keep the project's linters and formatters out of SeamSpec's files (ADR-20261201-7c4e). Not a question:
+    a formatter that rewrites a locked rule test makes the next commit fail as tampering. Written, then shown."""
+    try:
+        runners = load_config(root).runners
+    except ConfigError:
+        runners = {}
+    planned = lint_exclusions.plan(root, runners)
+    if not planned.changes and not planned.problems:
+        return
+    typer.echo("Linters and formatters: locked rule tests are hashed, so they must skip SeamSpec's files.")
+    try:
+        lint_exclusions.apply(root, planned)
+        failed = None
+    except OSError as exc:
+        failed = exc
+    for item in planned.changes:
+        status = "not saved" if failed else item.status
+        typer.echo(f"  {status:<9} {item.path} ({item.tool}): {item.line}")
+    for item in planned.problems:
+        typer.echo(f"  by hand   {item.path} ({item.tool}): {item.why}. Add {item.line}")
+    if failed:
+        typer.echo(f"  note: couldn't write them ({failed}); `seamspec doctor` lists what to add.")
 
 
 def _init_ci(root: Path, mode: str, wanted: bool | None) -> None:

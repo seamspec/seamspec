@@ -47,6 +47,11 @@ seamspec = "seamspec.cli:main"
 
 [dependency-groups]
 dev = [
+    "black>=26.10.1",
+    "flake8>=7.5.0",
+    "isort>=9.0.2",
+    "pre-commit>=4.7.0",
+    "pylint>=4.1.5",
     "pytest>=8",
     "ruff>=0.6",
 ]
@@ -71,3 +76,8 @@ extend-exclude = ["docs", "notes", ".seamspec"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.black]
+# Not used on this repository (ruff formats it); black is a dev dependency only so the tests can run it.
+# The exclusion keeps a `black .` from rewriting locked rule tests (ADR-20261201-7c4e).
+extend-exclude = '^/\.seamspec/'
