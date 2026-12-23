@@ -26,13 +26,13 @@ The safeguard is there so the person sees what a test runs outside the project b
   - each direct call to it, over all its lines (a multi-line `subprocess.run(…)` or `fetch(…)` is shown whole);
   - pytest: each call to a function or method in the test file that makes such a call, so `_git(root, "clone", …)` is listed and not only the `subprocess.run(["git", *args])` inside `_git`.
 - **At most 40 lines are listed.** Past that, the card says how many more use it and points to the file and `--full`.
-- **The whole test is still printed when a list of lines could leave out the one that matters.** The lines are listed only if *every* use is a direct call that is over when it returns (`run`, `check_output`, `os.system`, `requests.get`, `execSync`, `fetch`, …: `_PY_DIRECT`, `_JS_DIRECT`). Naming a constant, an exception or a result type is fine. Anything else prints the whole test:
+- **The whole test is still printed when a list of lines could leave out the one that matters.** The lines are listed only if *every* use is a direct call that is over when it returns (`subprocess.run`, `os.system`, `requests.get`, `execSync`, `fetch`, …: listed by module in `_PY_DIRECT` and `_JS_DIRECT`, so `webbrowser.get`, which returns a browser to use later, isn't one). Naming a constant, an exception or a result type is fine. Anything else prints the whole test:
   - an alias (`sh = os.system`), a `*` import, or the module or one of its functions passed to something else;
-  - an object used again later (`Popen`, `httpx.Client`, `requests.Session`, a socket, `spawn`, `new WebSocket`);
+  - an object used again later (`Popen`, `httpx.Client`, `requests.Session`, a socket, Node's `exec` / `spawn`, `new WebSocket`);
   - a helper that is renamed, passed on, or written as a `lambda`;
-  - vitest: a call that isn't at the top level or directly in a `test`, `describe`, `before…`/`after…` or `expect` callback (it may be in a function called from elsewhere, and callers can't be told by pattern), an import assigned in a way the patterns don't read, or a dynamic import whose target can't be read;
+  - vitest: a call that isn't at the top level or directly in a `test`, `describe`, `before…`/`after…` or `expect` callback (it may be in a function called from elsewhere, and callers can't be told by pattern), an import assigned in a way the patterns don't read, a dynamic import whose target can't be read, or a `/` that may be a regex the scan misread;
   - also, as before, a Python file that can't be parsed and a test with no recognised checks.
-- **What counts as reaching outside is unchanged** (`PY_OUTSIDE`, `JS_OUTSIDE`, the globals, dynamic imports). One gap is closed: `run = os.popen` (a reference to an `os` run function that isn't called right away) now counts. Before, only a call did.
+- **What counts as reaching outside is unchanged** (`PY_OUTSIDE`, `JS_OUTSIDE`, the globals, dynamic imports). One gap is closed: `run = os.popen` (a reference to an `os` run function that isn't called right away) now counts, and so does `const send = fetch`. Before, only a call did.
 
 Alternatives:
 - Treat `git` (or a list of programs) as safe. Rejected: a git command can run hooks and aliases, and a fixed list of trusted programs is easy to get wrong.

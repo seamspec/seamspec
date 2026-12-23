@@ -818,6 +818,7 @@ def test_what_counts_as_a_check(code: str, checks: list[tuple[int, str]], warnin
         ("vitest", "import c from /* x */ 'node:child_process';\nexpect(c).toBeTruthy();\n", "it uses child_process"),
         ("vitest", "const h = require('./helpers');\nexpect(vi.importActual).toBeTruthy();\n", ""),
         ("vitest", "const ws = new WebSocket('ws://x');\nexpect(ws).toBeTruthy();\n", "it uses WebSocket"),
+        ("vitest", "// fetch it\nconst api = make({ fetch: mock });\nexpect(api).toBe(1); // fetch\n", ""),  # a key, comments  # noqa: E501
         ("vitest", "import { prefetch } from './a';\nexpect(client.fetch(prefetch())).toBe(1);\n", ""),  # not global
     ],
 )  # fmt: skip
@@ -850,19 +851,20 @@ def test_a_test_with_no_checks_is_shown_in_full(in_repo: Path) -> None:
          "        stdout=subprocess.PIPE,\n    )\n"
          "except subprocess.CalledProcessError:\n    assert 0\n", [1, 4, 5, 6, 7, 8]),
         ("pytest", "import urllib.request\n\nx = 1\nassert urllib.request.urlopen('u')\n", [1, 4]),
-        ("vitest", "import { exec as run } from 'child_process';\nconst x = 1;\nexpect(run('l')).toBe(1);\n", [1, 3]),
+        ("vitest", "import { execSync as run } from 'child_process';\nconst x = 1;\nexpect(run('l')).toBe(1);\n", [1, 3]),  # noqa: E501
         ("vitest", "const cp = require('child_process');\nconst x = 1;\nexpect(cp.execSync('ls')).toBe(1);\n", [1, 3]),
-        ("vitest", "import {\n  exec,\n} from 'child_process';\nconst x = 1;\n"
-         "expect(exec('l')).toBe(1);\n", [1, 2, 3, 5]),
+        ("vitest", "import {\n  execSync,\n} from 'child_process';\nconst x = 1;\n"
+         "expect(execSync('l')).toBe(1);\n", [1, 2, 3, 5]),
         ("vitest", "const r = await fetch(\n  'https://x/)',\n  { method: 'POST' },\n);\n"
          "expect(r.ok).toBe(true);\n", [1, 2, 3, 4]),
-        ("vitest", "import { exec } from 'child_process';\ndescribe('d', () => {\n  beforeAll(async () => {\n    exec('a');\n  });\n"  # noqa: E501
-         "  test.each([1, 2])('x', (n) => {\n    const f = (x) => x;\n    if (n) {\n      exec('b');\n    }\n    expect(() => exec('c')).toThrow();\n  });\n});\n", [1, 4, 9, 11]),  # noqa: E501
-        ("vitest", "// We import child_process here\nimport { exec } from 'child_process';\n"
-         "expect(exec('l')).toBe(1);\n", [2, 3]),
+        ("vitest", "import { execSync } from 'child_process';\ndescribe('d', () => {\n  beforeAll(async () => {\n    execSync('a');\n  });\n"  # noqa: E501
+         "  test.each([1, 2])('x', (n) => {\n    const f = (x) => x;\n    if (n) {\n      execSync('b');\n    }\n    expect(() => execSync('c')).toThrow();\n  });\n});\n", [1, 4, 9, 11]),  # noqa: E501
+        ("vitest", "// We import child_process here\nimport { execSync } from 'child_process';\n"
+         "expect(execSync('l')).toBe(1);\n", [2, 3]),
         ("vitest", "const h = { Accept: '*/*' };\nconst r = await fetch('u', h);\n/* ok */\nexpect(r).toBe(1);\n", [2]),
-        ("vitest", "// like src/*\nimport { exec } from 'child_process';\n"
-         "expect(exec('l')).toBe(1);\n/* x */\n", [2, 3]),
+        ("vitest", "function slash() { return /\\//; } fetch('u');\nexpect(1).toBe(1);\n", [1]),
+        ("vitest", "// like src/*\nimport { execSync } from 'child_process';\n"
+         "expect(execSync('l')).toBe(1);\n/* x */\n", [2, 3]),
         ("vitest", "/* a\n b */ const x = 1;\nconst r = await fetch('u');\nexpect(r.ok).toBe(true);\n", [3]),
     ],
 )  # fmt: skip
@@ -889,32 +891,39 @@ def test_the_lines_that_reach_outside(runner_name: str, code: str, lines: list[i
         ("pytest", "import subprocess\n\nclass R:\n    def __init__(s, *a):\n"
          "        subprocess.run(a)\n\nassert R('x')\n"),
         ("vitest", "let cp;\ncp = await import('child_process');\nexpect(cp.execSync('x')).toBe(1);\n"),
-        ("vitest", "const run = promisify(require('child_process').exec);\nexpect(await run('x')).toBe(1);\n"),
+        ("vitest", "const run = promisify(require('child_process').execSync);\nexpect(await run('x')).toBe(1);\n"),
         ("vitest", "import { spawn } from 'child_process';\nconst p = spawn('sh');\n"
          "p.stdin.write('x');\nexpect(p).toBe(1);\n"),
         ("vitest", "import axios from 'axios';\nconst c = axios.create();\nexpect(await c.get('u')).toBe(1);\n"),
-        ("vitest", "import { exec } from 'child_process';\nfunction sh(a) {\n  return exec(a);\n}\n"
+        ("vitest", "import { execSync } from 'child_process';\nfunction sh(a) {\n  return execSync(a);\n}\n"
          "expect(sh('x')).toBe(1);\n"),
-        ("vitest", "import { exec } from 'child_process';\nconst sh = (a) => exec(a);\nexpect(sh('x')).toBe(1);\n"),
-        ("vitest", "import { exec } from 'child_process';\nconst o = {\n  sh(a) {\n    exec(a);\n"
+        ("vitest", "import { execSync } from 'child_process';\nconst sh = (a) => execSync(a);\nexpect(sh('x')).toBe(1);\n"),  # noqa: E501
+        ("vitest", "import { execSync } from 'child_process';\nconst o = {\n  sh(a) {\n    execSync(a);\n"
          "  },\n};\nexpect(o.sh('x')).toBe(1);\n"),
         *(
-            ("vitest", f"import {{ exec }} from 'child_process';\n{helper}\ntest('x', () => {{\n  sh('x');\n  expect(1).toBe(1);\n}});\n")  # noqa: E501
+            ("vitest", f"import {{ execSync }} from 'child_process';\n{helper}\ntest('x', () => {{\n  sh('x');\n  expect(1).toBe(1);\n}});\n")  # noqa: E501
             for helper in (
-                "function sh(a: string): { out: string } {\n  return { out: exec(a) };\n}",
-                "function sh<T>(a: string): T {\n  return exec(a);\n}",
-                "const sh = <T>(a: string) => exec(a);",
-                "const o = { sh: (a: string) => exec(a) };",
-                "const o = { sh: function (a) { return exec(a); } };",
-                "class O { sh = (a) => exec(a); }",
-                "class O { sh(a): string { if (a) { return exec(a); } } }",
-                "const sh = vi.fn((a) => exec(a));",
-                "['x'].forEach((a) => exec(a));",
+                "function sh(a: string): { out: string } {\n  return { out: execSync(a) };\n}",
+                "function sh<T>(a: string): T {\n  return execSync(a);\n}",
+                "const sh = <T>(a: string) => execSync(a);",
+                "const o = { sh: (a: string) => execSync(a) };",
+                "const o = { sh: function (a) { return execSync(a); } };",
+                "class O { sh = (a) => execSync(a); }",
+                "class O { sh(a): string { if (a) { return execSync(a); } } }",
+                "const sh = vi.fn((a) => execSync(a));",
+                "['x'].forEach((a) => execSync(a));",
             )
         ),
         ("vitest", "const r = await fetch(\n  `u/${`)`}`,\n  { method: 'POST' },\n);\nexpect(r).toBe(1);\n"),
         ("pytest", "import smtplib\n\n@pytest.mark.parametrize('c', [smtplib.SMTP])\ndef test_x(c):\n    assert c('host')\n"),  # noqa: E501
         ("pytest", "import subprocess\n\nclass R:\n    def _x(self, *a):\n        subprocess.run(a)\n    go = _x\n\nassert R().go('x')\n"),  # noqa: E501
+        ("vitest", "if (x) /['/]/.test(x); await fetch('u');\nexpect(1).toBe(1);\n"),
+        ("vitest", "import { exec } from 'child_process';\nconst c = exec('node');\nc.stdin.end('x');\nexpect(c).toBe(1);\n"),  # noqa: E501
+        ("vitest", "import http from 'http';\nconst r = http.get('http://x');\nr.write('x');\nexpect(r).toBe(1);\n"),
+        ("vitest", "const send = fetch;\nawait fetch('/a');\nawait send('/b');\nexpect(1).toBe(1);\n"),
+        ("vitest", "const send = fetch;\nexpect(await send('/b')).toBe(1);\n"),
+        ("vitest", "await fetch('/a');\nconst s = globalThis.fetch;\nexpect(await s('/b')).toBe(1);\n"),
+        ("pytest", "import webbrowser\nb = webbrowser.get()\nassert b.open('https://x')\n"),
         ("vitest", "const ws = new WebSocket('ws://x');\nws.send('x');\nexpect(ws).toBeTruthy();\n"),
     ],
 )  # fmt: skip

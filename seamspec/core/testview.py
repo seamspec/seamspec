@@ -48,7 +48,8 @@ _JS_DYNAMIC = re.compile(r"""(?<![\w.$])(?:import|require)\s*\((?!\s*['"`](?:nod
 _JS_TOKEN = re.compile(
     r"""(?P<quoted>'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*")"""
     r"""|(?P<template>`(?:\\.|[^`\\])*`)"""
-    r"""|(?P<regex>(?<=[(,=:\[!&|?{};])[ \t]*/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/)"""
+    r"""|(?P<regex>(?:(?<=[(,=:\[!&|?{;])|(?<==>)|(?<=\breturn))[ \t]*/"""
+    r"""(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/)"""
     r"""|(?P<comment>//[^\n]*|/\*.*?\*/)""",
     re.DOTALL,
 )
@@ -69,19 +70,31 @@ _JS_BLOCKS = {
 }
 # Calls that are over when they return, so the call itself shows everything they were asked to do. Anything
 # else (`Popen`, a session, a socket, an alias) can be used again elsewhere: then the whole test is shown.
+# By module, since the same name can mean something else: `webbrowser.get()` returns a browser to use later
+# (Copilot, PR #129).
+_HTTP = {"get", "post", "put", "patch", "delete", "head", "options", "request"}
 _PY_DIRECT = {
-    *("run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"),
-    *("get", "post", "put", "patch", "delete", "head", "options", "request", "urlopen", "urlretrieve"),
+    "subprocess": {"run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"},
+    "requests": _HTTP,
+    "httpx": _HTTP,
+    "urllib": {"urlopen", "urlretrieve"},
+    "urllib3": {"request"},
 }
 _PY_OS_DIRECT = ("system", "exec", "spawn", "posix_spawn")
+# Not `exec` or `execFile`: like `spawn`, they return a running process.
 _JS_DIRECT = {
-    *("exec", "execSync", "execFile", "execFileSync", "spawnSync"),
-    *("get", "post", "put", "patch", "delete", "head", "fetch"),
+    "child_process": {"execSync", "execFileSync", "spawnSync"},
+    "axios": _HTTP | {""},  # "": the module itself is the call, `axios(…)`
+    "node-fetch": {""},
+    "undici": {"fetch"},
 }
-_JS_CALLABLE = {"axios", "node-fetch"}  # modules whose default export is the call
 OUTSIDE_LINES_MAX = 40  # past this, the card says how many more lines use it
 # Built-in globals that reach the network without an import (Node 18+).
 _JS_GLOBALS = {"fetch": re.compile(r"(?<![\w.$])fetch\s*\("), "WebSocket": re.compile(r"\bnew\s+WebSocket\b")}
+# The same globals by name, called or not (`const send = fetch`), but not as a key (`{ fetch: mock }`).
+_JS_GLOBAL_NAME = re.compile(
+    r"(?<![\w.$])(?:(?:globalThis|window|global|self)\s*\.\s*)?(fetch|WebSocket)(?![\w$])(?!\s*:)"
+)
 
 
 @dataclass
@@ -203,12 +216,12 @@ def _python_outside_lines(tree: ast.Module, os_names: set[str]) -> list[int] | N
     each call over all its lines. None unless every use is a direct call (`_PY_DIRECT`): an alias, a
     session, a process object or a `*` import can be used on a line this wouldn't list, so the whole
     test is shown instead (Gemini, R14-F02)."""
-    bound: dict[str, str] = {}  # local name -> what it was imported as
+    bound: dict[str, tuple[str, str]] = {}  # local name -> its module, and its name there ("" for the module)
     lines: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             hits = [a for a in node.names if a.name.split(".")[0] in PY_OUTSIDE]
-            bound |= {a.asname or a.name.split(".")[0]: "" for a in hits}
+            bound |= {a.asname or a.name.split(".")[0]: (a.name.split(".")[0], "") for a in hits}
         elif isinstance(node, ast.ImportFrom) and node.module:
             module = node.module.split(".")[0]
             hits = [
@@ -218,7 +231,7 @@ def _python_outside_lines(tree: ast.Module, os_names: set[str]) -> list[int] | N
             ]
             if any(a.name == "*" for a in hits):
                 return None  # can't tell which names it brought in
-            bound |= {a.asname or a.name: f"os.{a.name}" if node.module == "os" else a.name for a in hits}
+            bound |= {a.asname or a.name: (module, a.name) for a in hits}
         else:
             continue
         if hits:
@@ -243,21 +256,21 @@ def _python_outside_lines(tree: ast.Module, os_names: set[str]) -> list[int] | N
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in bound:
-            name = bound[node.id]
+            module, name = bound[node.id]
         elif (
             isinstance(node, ast.Attribute)
             and isinstance(node.value, ast.Name)
             and node.value.id in os_names
             and node.attr.startswith(_PY_OS_RUN)
         ):
-            name = f"os.{node.attr}"
+            module, name = "os", node.attr
         else:
             continue
         top: ast.AST = node  # `subprocess` -> `subprocess.run`
         while isinstance(up := parents.get(top), ast.Attribute):
             top, name = up, up.attr
         if isinstance(up, ast.Call) and up.func is top:
-            direct = name[3:].startswith(_PY_OS_DIRECT) if name.startswith("os.") else name in _PY_DIRECT
+            direct = name.startswith(_PY_OS_DIRECT) if module == "os" else name in _PY_DIRECT.get(module, ())
             if not (direct or _harmless(name)):
                 return None
             top = up
@@ -357,15 +370,17 @@ def _js_outside_lines(code: str) -> list[int] | None:
     """The same for vitest, by pattern: the lines that import an outside module, or call it or
     `fetch`, each call up to its closing bracket. `code` has its comments blanked. None when a use
     isn't a direct call, or may be in a function called from elsewhere (R14-F03)."""
-    if _JS_DYNAMIC.search(code) or _JS_GLOBALS["WebSocket"].search(code):
+    if _JS_DYNAMIC.search(code):
         return None
     if any(m["template"] and re.search(r"\$\{[^}]*$", m["template"][:-1]) for m in _JS_TOKEN.finditer(code)):
         return None  # a template inside a template: where the outer one ends can't be told
     unquoted = _JS_TOKEN.sub(lambda m: _js_blank(m) if m["quoted"] or m["regex"] else m.group(), code)
     shape = _JS_TOKEN.sub(_js_blank, code)
+    if "/" in shape:
+        return None  # a division, or a regex the scan didn't recognise and so may have misread after
     imports: list[tuple[int, int]] = []
     calls: list[tuple[int, int]] = []
-    bound: dict[str, str] = {}  # local name -> the export it is, or "" for the whole module
+    bound: dict[str, tuple[str, str]] = {}  # local name -> its module, and the export it is ("" for the module)
     for pattern in _JS_BINDS:
         for m in pattern.finditer(code):
             module = _js_module(m["m"])
@@ -375,10 +390,10 @@ def _js_outside_lines(code: str) -> list[int] | None:
             braces = re.search(r"\{(.*)\}", m["b"], re.DOTALL)
             for piece in braces[1].split(",") if braces else []:
                 if names := [n for n in _JS_NAME.findall(piece) if n not in ("as", "type")]:
-                    bound[names[-1]] = names[0]  # `a as b` and `a: b` bind `b`
+                    bound[names[-1]] = (module, names[0])  # `a as b` and `a: b` bind `b`
             for name in _JS_NAME.findall(re.sub(r"\{.*\}", " ", m["b"], flags=re.DOTALL)):
                 if name not in ("as", "type"):
-                    bound[name] = "fetch" if module in _JS_CALLABLE else ""
+                    bound[name] = (module, "")
     for m in _JS_IMPORT.finditer(code):  # `cp = await import('child_process')`, `promisify(require(…).exec)`
         if _js_module(m[1]) in JS_OUTSIDE and not any(a <= m.start() < b for a, b in imports):
             return None
@@ -389,15 +404,22 @@ def _js_outside_lines(code: str) -> list[int] | None:
             calls.append((start, end + 1))
         return end is not None
 
-    for m in _JS_GLOBALS["fetch"].finditer(unquoted):
-        if not call(m.end() - 1, m.start()):
-            return None
-    for name, export in bound.items():
+    for m in _JS_GLOBAL_NAME.finditer(unquoted):
+        if any(a <= m.start() < b for a, b in imports) or m[1] in bound:
+            continue
+        opening = m.end() + len(unquoted[m.end() :]) - len(unquoted[m.end() :].lstrip())
+        if m[1] != "fetch" or opening >= len(shape) or not call(opening, m.start()):
+            return None  # `const send = fetch`, `new WebSocket(…)`
+    for name, (module, export) in bound.items():
         for m in re.finditer(rf"(?<![\w$.]){re.escape(name)}(?![\w$])((?:\s*\.\s*[\w$]+)*)\s*(\(?)", unquoted):
             if any(a <= m.start() < b for a, b in imports):
                 continue
             used = _JS_NAME.findall(m[1])
-            if not m[2] or (used[-1] if used else export) not in _JS_DIRECT or not call(m.end() - 1, m.start()):
+            if (
+                not m[2]
+                or (used[-1] if used else export) not in _JS_DIRECT.get(module, ())
+                or not call(m.end() - 1, m.start())
+            ):
                 return None
     if not all(_js_in_place(shape, a) for a, _ in calls):
         return None
@@ -409,12 +431,17 @@ def _javascript(code: str, view: TestView) -> None:
     view.parsed = False
     view.checks = [Check(i, _one_line(line)) for i, line in enumerate(view.lines, 1) if "expect(" in line]
     # `require/* x */('child_process')` (Copilot, PR #125); blanked in place, so line numbers still match
-    code = _JS_TOKEN.sub(lambda m: _js_blank(m) if m["comment"] else m.group(), code)
+    raw, code = code, _JS_TOKEN.sub(lambda m: _js_blank(m) if m["comment"] else m.group(), code)
+    shape = _JS_TOKEN.sub(_js_blank, code)
+    if "/" in shape:  # maybe a regex not recognised as one, so its end may have been read as a comment
+        code = f"{raw}\n{code}"  # (Copilot, PR #129): look in the comments too, and show the whole test
     names = (m.group(1) for m in _JS_IMPORT.finditer(code))  # `dns/promises` is `dns`; `@scope/x` stays whole
     used = {_js_module(n) for n in names} & JS_OUTSIDE
     if _JS_DYNAMIC.search(code):
         used.add("a dynamic import")
     used |= {name for name, pattern in _JS_GLOBALS.items() if pattern.search(code)}
+    if any(m[1] == "fetch" for m in _JS_GLOBAL_NAME.finditer(shape)):
+        used.add("fetch")
     _outside_warning(view, used)
     if used:
         view.outside_lines = _js_outside_lines(code) or []
