@@ -4,6 +4,9 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+- **A test that runs other programs or uses the network no longer fills the review screen.** In 0.1.3, `seamspec review` printed such a test in full, so in a project whose tests set up a git repository with `subprocess`, every rule was printed whole. The card now lists just the lines that use `subprocess` (or `socket`, `os.system`, `child_process`, `fetch`, …), with their line numbers; `--full` still prints everything. The whole test is still printed when those lines can't all be listed (an alias, or a client, session or process object used again later), when no checks were recognised, or when a Python test can't be read.
+
 ## [0.1.3] - 2026-12-08
 
 A shorter review screen, and the commit check stays with the folder that set it up.

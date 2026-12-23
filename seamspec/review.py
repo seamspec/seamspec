@@ -88,9 +88,10 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None, fu
     """A rule for the reviewer: a card, then what its test checks (SPEC §15.1, ADR-20261011-8013,
     ADR-20261208-5b2e). Everything comes from the record or is read out of the test file; nothing the
     agent wrote *about* its test is shown. The test itself is named with its path, not printed, unless
-    `full` (`--full`) or `TestView.whole` says the card isn't enough (it uses network or other-program
-    modules or calls, no checks were recognized, or a Python file couldn't be parsed): then the code
-    is the part to read, so it is shown in full, with the reason (§12.4.3 rule 4)."""
+    `full` (`--full`) or `TestView.whole` says the card isn't enough (no checks were recognized, a
+    Python file couldn't be parsed, or it uses network or other-program modules other than by a
+    direct call): then it is shown in full, with the reason (§12.4.3 rule 4). A test that only
+    calls them directly gets those lines on its card instead (ADR-20261208-e4a1)."""
     divider(f"{position or f'Rule [{inv.status.value}]'} · {inv.id}")
     typer.echo(f"  Title:  {inv.title}")
     if inv.critical:  # ADR-20261013-c1a9
@@ -119,6 +120,14 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None, fu
         typer.echo(f"\n  What this test checks ({how}):")
         for check in view.checks:
             typer.echo(f"    {check.line:>4}  {check.text}")
+    if view.outside_lines and not full and not view.whole:  # what reaches outside, not the setup around it
+        names = ", ".join(sorted(view.outside))
+        typer.echo(f"\n  Lines that use {names} (the whole test: the file above, or --full):")
+        shown = view.outside_lines[: testview.OUTSIDE_LINES_MAX]
+        for number in shown:
+            typer.echo(f"    {number:>4}  {view.lines[number - 1].strip()}")
+        if more := len(view.outside_lines) - len(shown):
+            typer.echo(f"    … and {more} more line(s) that use it: see the file, or --full")
     if not full and not view.whole:
         return
     why = "" if full else f", shown because {view.whole}"

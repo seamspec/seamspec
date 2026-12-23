@@ -44,7 +44,42 @@ _JS_IMPORT = re.compile(r"""(?:from\s+|require\s*\(\s*|import\s*\(?\s*)['"`](?:n
 # A dynamic `import(…)` or `require(…)` whose target isn't a plain string (a variable, `${…}`): it can't be
 # read, so it counts as reaching outside (Copilot, PR #125).
 _JS_DYNAMIC = re.compile(r"""(?<![\w.$])(?:import|require)\s*\((?!\s*['"`](?:node:)?[\w@/.-]+['"`]\s*[,)])""")
-_JS_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+# Strings, regex literals and comments, told apart so that `/*` in a string isn't a comment (Gemini, R14-F01).
+_JS_TOKEN = re.compile(
+    r"""(?P<quoted>'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*")"""
+    r"""|(?P<template>`(?:\\.|[^`\\])*`)"""
+    r"""|(?P<regex>(?<=[(,=:\[!&|?{};])[ \t]*/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])+/)"""
+    r"""|(?P<comment>//[^\n]*|/\*.*?\*/)""",
+    re.DOTALL,
+)
+# What an import binds: `import x from 'm'`, `import { a as b } from 'm'`, `import * as x from 'm'`,
+# `const x = require('m')`, `const { a: b } = await import('m')`.
+_JS_BINDS = (
+    re.compile(r"""\bimport\s+(?P<b>[^'"`;]+?)\s*\bfrom\s*['"`](?:node:)?(?P<m>[\w@/.-]+)['"`]"""),
+    re.compile(
+        r"""\b(?:const|let|var)\s+(?P<b>[^=;]+?)\s*=\s*(?:await\s+)?(?:require|import)\s*\(\s*"""
+        r"""['"`](?:node:)?(?P<m>[\w@/.-]+)['"`]\s*\)(?!\s*[.(\[])"""
+    ),
+)
+_JS_NAME = re.compile(r"[A-Za-z_$][\w$]*")
+# What a callback may be passed to for the calls in it to run right there, once, as written.
+_JS_BLOCKS = {
+    *("test", "it", "describe", "suite", "expect"),
+    *("beforeAll", "beforeEach", "afterAll", "afterEach"),
+}
+# Calls that are over when they return, so the call itself shows everything they were asked to do. Anything
+# else (`Popen`, a session, a socket, an alias) can be used again elsewhere: then the whole test is shown.
+_PY_DIRECT = {
+    *("run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"),
+    *("get", "post", "put", "patch", "delete", "head", "options", "request", "urlopen", "urlretrieve"),
+}
+_PY_OS_DIRECT = ("system", "exec", "spawn", "posix_spawn")
+_JS_DIRECT = {
+    *("exec", "execSync", "execFile", "execFileSync", "spawnSync"),
+    *("get", "post", "put", "patch", "delete", "head", "fetch"),
+}
+_JS_CALLABLE = {"axios", "node-fetch"}  # modules whose default export is the call
+OUTSIDE_LINES_MAX = 40  # past this, the card says how many more lines use it
 # Built-in globals that reach the network without an import (Node 18+).
 _JS_GLOBALS = {"fetch": re.compile(r"(?<![\w.$])fetch\s*\("), "WebSocket": re.compile(r"\bnew\s+WebSocket\b")}
 
@@ -62,6 +97,9 @@ class TestView:
     parsed: bool = True  # False: the checks come from a plain text scan, not from a parse
     warnings: list[str] = field(default_factory=list)
     outside: set[str] = field(default_factory=set)  # network / other-program modules or calls it uses
+    # The lines that import or use them (1-based), shown on the card instead of the whole test
+    # (ADR-20261208-e4a1). Empty when `outside` is: or when they couldn't be found, and then `whole` says so.
+    outside_lines: list[int] = field(default_factory=list)
     whole: str = ""  # why the card isn't enough and the whole test should be shown; "" when it is enough
 
     @property
@@ -133,27 +171,253 @@ def _python(code: str, view: TestView) -> None:
             outside |= {node.module.split(".")[0]} & PY_OUTSIDE
             if node.module == "os":  # `from os import *` brings `system` in too (Copilot, PR #125)
                 outside |= {f"os.{a.name}" for a in node.names if a.name == "*" or a.name.startswith(_PY_OS_RUN)}
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in os_names
-            and node.func.attr.startswith(_PY_OS_RUN)
+        if (  # `os.system(…)`, or `run = os.popen` used later
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in os_names
+            and node.attr.startswith(_PY_OS_RUN)
         ):
-            outside.add(f"os.{node.func.attr}")
+            outside.add(f"os.{node.attr}")
     view.checks = [Check(line, text) for line, text in sorted(found.items())]
     _outside_warning(view, outside)
+    if outside:
+        view.outside_lines = _python_outside_lines(tree, os_names) or []
+
+
+def _span(node: ast.AST) -> range:
+    end = getattr(node, "end_lineno", None) or node.lineno  # type: ignore[attr-defined]
+    return range(node.lineno, end + 1)  # type: ignore[attr-defined]
+
+
+def _harmless(name: str) -> bool:
+    """A constant, exception or result type: naming it runs nothing."""
+    return name in ("PIPE", "STDOUT", "DEVNULL", "CompletedProcess") or name.endswith(("Error", "Exception", "Expired"))
+
+
+def _is_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    return any(_name(d.func if isinstance(d, ast.Call) else d) == "fixture" for d in node.decorator_list)
+
+
+def _python_outside_lines(tree: ast.Module, os_names: set[str]) -> list[int] | None:
+    """The lines that import an outside module, call it, or call a function in this file that does,
+    each call over all its lines. None unless every use is a direct call (`_PY_DIRECT`): an alias, a
+    session, a process object or a `*` import can be used on a line this wouldn't list, so the whole
+    test is shown instead (Gemini, R14-F02)."""
+    bound: dict[str, str] = {}  # local name -> what it was imported as
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            hits = [a for a in node.names if a.name.split(".")[0] in PY_OUTSIDE]
+            bound |= {a.asname or a.name.split(".")[0]: "" for a in hits}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            module = node.module.split(".")[0]
+            hits = [
+                a
+                for a in node.names
+                if module in PY_OUTSIDE or (node.module == "os" and (a.name == "*" or a.name.startswith(_PY_OS_RUN)))
+            ]
+            if any(a.name == "*" for a in hits):
+                return None  # can't tell which names it brought in
+            bound |= {a.asname or a.name: f"os.{a.name}" if node.module == "os" else a.name for a in hits}
+        else:
+            continue
+        if hits:
+            lines |= set(_span(node))
+
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    # Functions and methods in this file that reach outside: `_git(root, "clone", …)`, `repo.git("clone")`.
+    helpers: set[tuple[str, bool]] = set()  # name, is it a method
+
+    def add(node: ast.AST) -> bool:
+        """List `node`, and note the function it is in. False when that can't be called by name."""
+        lines.update(_span(node))
+        up = parents.get(node)
+        while up is not None and not isinstance(up, ast.FunctionDef | ast.AsyncFunctionDef):
+            if isinstance(up, ast.Lambda):
+                return False
+            up = parents.get(up)
+        if up is not None and not _is_fixture(up):  # a fixture is asked for by name, not called
+            helpers.add((up.name, isinstance(parents.get(up), ast.ClassDef)))
+            return not (up.name.startswith("__") or up.name in bound)
+        return True
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in bound:
+            name = bound[node.id]
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in os_names
+            and node.attr.startswith(_PY_OS_RUN)
+        ):
+            name = f"os.{node.attr}"
+        else:
+            continue
+        top: ast.AST = node  # `subprocess` -> `subprocess.run`
+        while isinstance(up := parents.get(top), ast.Attribute):
+            top, name = up, up.attr
+        if isinstance(up, ast.Call) and up.func is top:
+            direct = name[3:].startswith(_PY_OS_DIRECT) if name.startswith("os.") else name in _PY_DIRECT
+            if not (direct or _harmless(name)):
+                return None
+            top = up
+            while (up := parents.get(top)) is not None and (  # `subprocess.run(…).stdout.strip()`
+                (isinstance(up, ast.Attribute) and up.value is top) or (isinstance(up, ast.Call) and up.func is top)
+            ):
+                top = up
+        elif not _harmless(name):
+            return None
+        if not add(top):
+            return None
+
+    seen: set[tuple[str, bool]] = set()
+    while todo := helpers - seen:  # a helper that calls a helper is one too
+        seen |= todo
+        for node in ast.walk(tree):
+            function = (
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and (
+                    (node.id, False) in todo or (node.id, True) in todo  # `run = _git` in the class body
+                )
+            )
+            if not function and not (isinstance(node, ast.Attribute) and (node.attr, True) in todo):
+                continue
+            up = parents.get(node)
+            if not (isinstance(up, ast.Call) and up.func is node) or not add(up):
+                return None  # passed on or renamed
+    return sorted(lines)
+
+
+def _js_blank(m: re.Match[str]) -> str:
+    return re.sub(r"[^\n]", " ", m.group())
+
+
+def _js_close(shape: str, at: int) -> int | None:
+    """Where the bracket opened at `at` closes, or None. `shape` has its strings blanked."""
+    depth = 0
+    for i in range(at, len(shape)):
+        depth += (shape[i] in "([{") - (shape[i] in ")]}")
+        if depth == 0:
+            return i
+    return None
+
+
+def _js_open(shape: str, at: int) -> int:
+    """The bracket still open just before `at`, or -1."""
+    depth = 0
+    for i in range(at - 1, -1, -1):
+        depth += (shape[i] in ")]}") - (shape[i] in "([{")
+        if depth < 0:
+            return i
+    return -1
+
+
+def _js_in_place(shape: str, at: int) -> bool:
+    """The code at `at` runs where it stands: at the top level, or in callbacks of `_JS_BLOCKS` and plain
+    blocks. Anything else may be a function called from elsewhere. Asked this way round because there
+    are too many ways to write a function to recognise them all (Gemini, R14-F05)."""
+    while True:
+        opening = _js_open(shape, at)
+        before = shape[max(opening + 1, shape.rfind(";", 0, at) + 1) : at]
+        while (inner := re.sub(r"\([^()\[\]{}]*\)|\[[^()\[\]{}]*\]|\{[^()\[\]{}]*\}", " ", before)) != before:
+            before = inner  # only what is at this level
+        callback = "=>" in before
+        if opening >= 0 and shape[opening] == "{" and not callback:
+            head = shape[:opening].rstrip()
+            if head.endswith("=>"):
+                at, callback = len(head), True
+                opening = _js_open(shape, at)
+            elif head.endswith(")"):  # `if (…) {` runs here; `function f(…) {` and a method don't
+                if not re.search(
+                    r"(?<![\w$.])(?:if|for|while|switch|catch)\s*$", shape[: _js_open(shape, len(head) - 1)]
+                ):
+                    return False
+            elif not re.search(r"(?:[=(,:\[;?]|(?<![\w$.])(?:try|else|finally|do|return))$|^$", head):
+                return False
+        if callback:
+            if opening < 0 or shape[opening] != "(":
+                return False
+            head = shape[:opening].rstrip()
+            if head.endswith(")"):  # `test.each(…)("…", () => …)`
+                head = shape[: max(_js_open(shape, len(head) - 1), 0)].rstrip()
+            name = re.search(r"(?<![\w$.])([A-Za-z_$][\w$]*)(?:\.[\w$]+)*$", head)
+            if name is None or name[1] not in _JS_BLOCKS:
+                return False
+        if opening < 0:
+            return True
+        at = opening
+
+
+def _js_module(name: str) -> str:
+    return name if name.startswith("@") else name.split("/")[0]
+
+
+def _js_outside_lines(code: str) -> list[int] | None:
+    """The same for vitest, by pattern: the lines that import an outside module, or call it or
+    `fetch`, each call up to its closing bracket. `code` has its comments blanked. None when a use
+    isn't a direct call, or may be in a function called from elsewhere (R14-F03)."""
+    if _JS_DYNAMIC.search(code) or _JS_GLOBALS["WebSocket"].search(code):
+        return None
+    if any(m["template"] and re.search(r"\$\{[^}]*$", m["template"][:-1]) for m in _JS_TOKEN.finditer(code)):
+        return None  # a template inside a template: where the outer one ends can't be told
+    unquoted = _JS_TOKEN.sub(lambda m: _js_blank(m) if m["quoted"] or m["regex"] else m.group(), code)
+    shape = _JS_TOKEN.sub(_js_blank, code)
+    imports: list[tuple[int, int]] = []
+    calls: list[tuple[int, int]] = []
+    bound: dict[str, str] = {}  # local name -> the export it is, or "" for the whole module
+    for pattern in _JS_BINDS:
+        for m in pattern.finditer(code):
+            module = _js_module(m["m"])
+            if module not in JS_OUTSIDE:
+                continue
+            imports.append(m.span())
+            braces = re.search(r"\{(.*)\}", m["b"], re.DOTALL)
+            for piece in braces[1].split(",") if braces else []:
+                if names := [n for n in _JS_NAME.findall(piece) if n not in ("as", "type")]:
+                    bound[names[-1]] = names[0]  # `a as b` and `a: b` bind `b`
+            for name in _JS_NAME.findall(re.sub(r"\{.*\}", " ", m["b"], flags=re.DOTALL)):
+                if name not in ("as", "type"):
+                    bound[name] = "fetch" if module in _JS_CALLABLE else ""
+    for m in _JS_IMPORT.finditer(code):  # `cp = await import('child_process')`, `promisify(require(…).exec)`
+        if _js_module(m[1]) in JS_OUTSIDE and not any(a <= m.start() < b for a, b in imports):
+            return None
+
+    def call(opening: int, start: int) -> bool:
+        end = _js_close(shape, opening) if shape[opening] == "(" else None
+        if end is not None:
+            calls.append((start, end + 1))
+        return end is not None
+
+    for m in _JS_GLOBALS["fetch"].finditer(unquoted):
+        if not call(m.end() - 1, m.start()):
+            return None
+    for name, export in bound.items():
+        for m in re.finditer(rf"(?<![\w$.]){re.escape(name)}(?![\w$])((?:\s*\.\s*[\w$]+)*)\s*(\(?)", unquoted):
+            if any(a <= m.start() < b for a, b in imports):
+                continue
+            used = _JS_NAME.findall(m[1])
+            if not m[2] or (used[-1] if used else export) not in _JS_DIRECT or not call(m.end() - 1, m.start()):
+                return None
+    if not all(_js_in_place(shape, a) for a, _ in calls):
+        return None
+    spans = [(code.count("\n", 0, a) + 1, code.count("\n", 0, b) + 1) for a, b in imports + calls]
+    return sorted({n for a, b in spans for n in range(a, b + 1)})
 
 
 def _javascript(code: str, view: TestView) -> None:
     view.parsed = False
     view.checks = [Check(i, _one_line(line)) for i, line in enumerate(view.lines, 1) if "expect(" in line]
-    code = _JS_BLOCK_COMMENT.sub(" ", code)  # `require/* x */('child_process')` (Copilot, PR #125)
+    # `require/* x */('child_process')` (Copilot, PR #125); blanked in place, so line numbers still match
+    code = _JS_TOKEN.sub(lambda m: _js_blank(m) if m["comment"] else m.group(), code)
     names = (m.group(1) for m in _JS_IMPORT.finditer(code))  # `dns/promises` is `dns`; `@scope/x` stays whole
-    used = {n if n.startswith("@") else n.split("/")[0] for n in names} & JS_OUTSIDE
+    used = {_js_module(n) for n in names} & JS_OUTSIDE
     if _JS_DYNAMIC.search(code):
         used.add("a dynamic import")
-    _outside_warning(view, used | {name for name, pattern in _JS_GLOBALS.items() if pattern.search(code)})
+    used |= {name for name, pattern in _JS_GLOBALS.items() if pattern.search(code)}
+    _outside_warning(view, used)
+    if used:
+        view.outside_lines = _js_outside_lines(code) or []
 
 
 def _outside_warning(view: TestView, modules: set[str]) -> None:
@@ -161,7 +425,6 @@ def _outside_warning(view: TestView, modules: set[str]) -> None:
     if modules:
         names = ", ".join(sorted(modules))
         view.warnings.append(f"it uses {names}: a behavior test rarely needs the network or other programs")
-        view.whole = view.whole or f"it uses {names}"
 
 
 def analyze(code: str, runner: str) -> TestView:
@@ -169,6 +432,8 @@ def analyze(code: str, runner: str) -> TestView:
     JavaScript / TypeScript, anything else is parsed as Python."""
     view = TestView(lines=code.splitlines())
     (_javascript if runner == "vitest" else _python)(code, view)
+    if view.outside and not view.outside_lines:  # its lines couldn't be pinned down: show it all
+        view.whole = view.whole or f"it uses {', '.join(sorted(view.outside))}"
     if not view.checks:
         view.warnings.insert(
             0,
