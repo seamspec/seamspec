@@ -633,7 +633,8 @@ def test_real_claude_cli_shares_a_local_install_with_a_linked_worktree(
     assert claude_plugin.install(project).status == "installed"
     here = claude_plugin.precheck(linked)
     assert here is not None and here.status == "unchanged" and "already enabled" in here.message
-    assert ".claude/settings.local.json" in (linked / ".gitignore").read_text()
+    ignored = ["git", "-C", str(project), "check-ignore", "-q", ".claude/settings.local.json"]
+    assert subprocess.run(ignored).returncode == 0
     monkeypatch.setenv(claude_plugin.SOURCE_ENV, f"{plugin_server}#v1.0.1")  # moved from the linked worktree
     assert [u.version for u in claude_plugin.upgrades(linked)] == ["1.0.0"]
     moved = claude_plugin.install(linked)
@@ -1065,3 +1066,69 @@ def test_odd_paths_of_other_projects_dont_matter(fake_claude: Path, project: Pat
     assert claude_plugin.survey(project, fresh=True).elsewhere == 1
     listing(tmp_path, project, {**ELSEWHERE, "enabled": False, "projectPath": str(tmp_path / "a")})
     assert claude_plugin.precheck(project) is None
+
+
+# --- Copilot's review of PR #131 ----------------------------------------------------------------------------
+
+
+def test_a_linked_worktrees_own_settings_count_until_the_main_ones_say_otherwise(
+    fake_claude: Path, project: Path, tmp_path: Path, config: Path
+) -> None:
+    linked = worktree(project, tmp_path)
+    switches(linked / ".claude", "settings.local.json", seamspec=True)
+    assert claude_plugin._settings_enabling(linked) == [".claude/settings.local.json"]
+    switches(project / ".claude", "settings.local.json")  # says nothing about the plugin
+    assert claude_plugin._settings_enabling(linked) == [".claude/settings.local.json"]
+    switches(project / ".claude", "settings.local.json", seamspec=False)
+    assert claude_plugin._settings_enabling(linked) == []
+
+
+@pytest.mark.skipif(shutil.which("claude") is None, reason="Claude Code CLI not installed")
+def test_real_claude_cli_merges_both_local_settings_in_a_linked_worktree(project: Path, tmp_path: Path) -> None:
+    linked = worktree(project, tmp_path)
+    for args in (["marketplace", "add", str(CHECKOUT)], ["install", "seamspec@seamspec"]):
+        subprocess.run(["claude", "plugin", *args, "--scope", "user"], cwd=project, capture_output=True)
+    subprocess.run(["claude", "plugin", "disable", "seamspec@seamspec", "--scope", "user"], cwd=project)
+    switches(linked / ".claude", "settings.local.json", seamspec=True)
+    assert claude_plugin.enabled_here(linked)
+    switches(project / ".claude", "settings.local.json", seamspec=False)
+    assert not claude_plugin.enabled_here(linked)
+
+
+def test_the_main_worktrees_local_settings_are_never_committed(
+    fake_claude: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))  # no ignore file of the person's own
+    linked = worktree(project, tmp_path)
+    switches(project / ".claude", "settings.local.json", seamspec=True)
+    listing(tmp_path, project, MINE)
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    assert "updated   .git/info/exclude (.claude/settings.local.json, in the main worktree)" in init(linked)
+    status = ["git", "-C", str(project), "status", "--short", "-uall"]
+    assert ".claude" not in subprocess.run(status, capture_output=True, text=True).stdout
+    assert ".git/info/exclude" not in init(linked)  # once is enough
+
+
+@pytest.mark.parametrize("why", ["list fails", "never enabled", "turned off"])
+def test_a_failed_install_is_remembered_until_the_plugin_is_settled(
+    fake_claude: Path, project: Path, tmp_path: Path, config: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    init(project, "--no-plugin")
+    claude_plugin.remember(project, claude_plugin.PluginResult("failed", "boom", scopes=("local",)), ("local",))
+    if why == "list fails":  # only the settings say it is on
+        monkeypatch.setenv("FAKE_CLAUDE_LIST_FAIL", "timeout")
+        switches(config, "settings.json", seamspec=True)
+    else:
+        listing(tmp_path, project, {**MINE, "enabled": False})
+    if why == "turned off":
+        switches(project / ".claude", "settings.local.json", seamspec=False)
+    assert "Claude Code plugin: unchanged" in init(project, "--plugin")
+    assert (project / claude_plugin.FAILURE_REL).exists() == (why != "turned off")
+
+
+def test_another_marketplaces_user_copy_is_turned_off_only_here(
+    fake_claude: Path, project: Path, tmp_path: Path, released_build: str
+) -> None:
+    listing(tmp_path, project, {**MINE, "id": "seamspec@my-dev", "scope": "user"})
+    out = init(project, "--plugin", "--plugin-scope", "project")
+    assert "`claude plugin disable seamspec@my-dev --scope local`" in out

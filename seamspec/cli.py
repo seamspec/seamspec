@@ -474,8 +474,7 @@ def _init_plugin(root: Path, wanted: bool | None, scope: str | None = None) -> N
     typer.echo(f"Claude Code plugin: {result.status} ({result.message})")
     if result.status == "failed":
         _echo_manual_install(result.scopes or (scope or "local",))
-    if result.gitignore in ("created", "updated"):
-        typer.echo(f"  {result.gitignore:<9} .gitignore ({claude_plugin.SETTINGS_LOCAL})")
+    _echo_ignored(result.gitignore)
     if result.status == "installed":
         typer.echo("  Start a new Claude Code session (or run /reload-plugins) to load it.")
         if scope == "project":
@@ -483,6 +482,13 @@ def _init_plugin(root: Path, wanted: bool | None, scope: str | None = None) -> N
                 f"  Commit {claude_plugin.SETTINGS['project']}. Teammates also need the `seamspec` command;"
                 " without it the plugin stays silent."
             )
+
+
+def _echo_ignored(status: str | None) -> None:
+    if status == "excluded":
+        typer.echo(f"  updated   {claude_plugin.EXCLUDE} ({claude_plugin.SETTINGS_LOCAL}, in the main worktree)")
+    elif status in ("created", "updated"):
+        typer.echo(f"  {status:<9} .gitignore ({claude_plugin.SETTINGS_LOCAL})")
 
 
 def _echo_manual_install(scopes: tuple[str, ...], *, upgrade: bool = False) -> None:
@@ -510,8 +516,7 @@ def _init_plugin_upgrade(root: Path, pending: list[claude_plugin.Upgrade], wante
     typer.echo(f"Claude Code plugin: {result.status} ({result.message})")
     if result.status == "failed":
         _echo_manual_install(result.scopes or tuple(item.scope for item in pending), upgrade=True)
-    if result.gitignore in ("created", "updated"):
-        typer.echo(f"  {result.gitignore:<9} .gitignore ({claude_plugin.SETTINGS_LOCAL})")
+    _echo_ignored(result.gitignore)
     if result.status == "upgraded":
         typer.echo("  Restart Claude Code to load it.")
         if any(item.scope == "project" for item in pending):

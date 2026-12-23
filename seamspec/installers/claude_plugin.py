@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import __version__
+from ..core.store import atomic_write
 from .ci import REPOSITORY, released
 from .scaffold import merge_gitignore
 
@@ -39,6 +40,7 @@ PLUGIN_ID = "seamspec@seamspec"
 SCOPES = ("local", "project")
 SETTINGS = {"local": ".claude/settings.local.json", "project": ".claude/settings.json"}
 SETTINGS_LOCAL = SETTINGS["local"]
+EXCLUDE = ".git/info/exclude"
 SOURCE_ENV = "SEAMSPEC_PLUGIN_MARKETPLACE"  # any source `claude plugin marketplace add` takes (release rehearsal)
 _GITHUB_SHORT = re.compile(r"[\w.-]+/[\w.-]+(#\S+)?")  # owner/repo[#ref]
 TIMEOUT_SECONDS = 120
@@ -50,6 +52,7 @@ class PluginResult:
     message: str = ""
     gitignore: str | None = None  # what happened to .gitignore (created | updated | unchanged)
     scopes: tuple[str, ...] = ()  # failed only: the scopes it left without a working plugin
+    settled: bool = True  # unchanged only: on, or turned off on purpose; an earlier failed install is over
 
 
 def checkout() -> Path | None:
@@ -185,11 +188,11 @@ def _main_worktree(root: Path) -> Path | None:
     return _resolved(common.parent) if out.returncode == 0 and common.name == ".git" else None
 
 
-def _settings_file(root: Path, scope: str) -> Path:
-    """Where Claude Code keeps this repository's settings for the scope."""
-    own = root / SETTINGS[scope]
+def _settings_files(root: Path, scope: str) -> list[Path]:
+    """Where Claude Code reads this repository's settings for the scope; a later file wins. In a linked
+    worktree the `local` ones are its own, then the main worktree's (2.1.296 writes only there)."""
     main = _main_worktree(root) if scope == "local" else None
-    return main / SETTINGS[scope] if main is not None and (main / SETTINGS[scope]).is_file() else own
+    return [root / SETTINGS[scope]] + ([main / SETTINGS[scope]] if main not in (None, _resolved(root)) else [])
 
 
 def _switch(path: Path, plugin: str | None = None) -> dict[str, bool]:
@@ -262,14 +265,16 @@ class Upgrade:
 
 
 def _settings_pin(root: Path, scope: str) -> tuple[str, str] | None:
-    """(url, ref) this repository's settings file pins the marketplace to, if it is a git source. Read
-    only: changes always go through Claude Code's own CLI."""
-    try:
-        settings = json.loads(_settings_file(root, scope).read_text(encoding="utf-8"))
-        source = settings["extraKnownMarketplaces"][PLUGIN_ID.split("@")[1]]["source"]
-        return (source["url"], source.get("ref") or "") if source["source"] == "git" else None
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+    """(url, ref) this repository's settings pin the marketplace to, if it is a git source. Read only:
+    changes always go through Claude Code's own CLI."""
+    for path in reversed(_settings_files(root, scope)):
+        try:
+            settings = json.loads(path.read_text(encoding="utf-8"))
+            source = settings["extraKnownMarketplaces"][PLUGIN_ID.split("@")[1]]["source"]
+            return (source["url"], source.get("ref") or "") if source["source"] == "git" else None
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
 
 
 def upgrades(root: Path) -> list[Upgrade]:
@@ -340,12 +345,26 @@ def upgrade(root: Path, pending: list[Upgrade]) -> PluginResult:
 def _ignore_local_settings(root: Path) -> str | None:
     """`.claude/settings.local.json` holds this machine's checkout path: never commit it. Only when
     the file exists, so a manual install, or an install that failed halfway, is covered too. From a linked
-    worktree, Claude Code writes it in the main one."""
-    if not (root / SETTINGS_LOCAL).exists() and not (
-        (root / ".git").is_file() and _settings_file(root, "local").exists()
-    ):
+    worktree, Claude Code writes it in the main one: that folder's `.gitignore` belongs to another branch, so
+    git's own exclude file, which every worktree shares and nobody commits, gets the line (`excluded`)."""
+    own, *mains = _settings_files(root, "local")
+    if mains and mains[0].exists() and _exclude_for_all_worktrees(mains[0].parents[1]):
+        return "excluded"
+    if not own.exists():
         return None
     return merge_gitignore(root, (SETTINGS_LOCAL,), "SeamSpec: Claude Code plugin enabled on this machine only")
+
+
+def _exclude_for_all_worktrees(main: Path) -> bool:
+    """Add the local settings file to `.git/info/exclude`, unless git ignores it in `main` already."""
+    ignored = subprocess.run(["git", "-C", str(main), "check-ignore", "-q", SETTINGS_LOCAL], capture_output=True)
+    path = main / EXCLUDE
+    old = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if ignored.returncode == 0 or SETTINGS_LOCAL in old.splitlines():
+        return False
+    path.parent.mkdir(exist_ok=True)
+    atomic_write(path, old + ("" if not old or old.endswith("\n") else "\n") + SETTINGS_LOCAL + "\n")
+    return True
 
 
 def precheck(root: Path, scope: str = "local") -> PluginResult | None:
@@ -381,7 +400,8 @@ def precheck(root: Path, scope: str = "local") -> PluginResult | None:
         at = f"project scope{_version(entry)}" if team else _where(entry)
         turn_on = f"claude plugin enable {entry['id']} --scope {'project' if team else _turn_on_scope(entry, root)}"
         message = f"{entry['id']} is installed for this repository ({at}) but turned off; `{turn_on}`"
-        return PluginResult("unchanged", message + " turns it on", _ignore_local_settings(root))
+        on_purpose = _turned_off(entry, root, ("project",) if team else SCOPES)
+        return PluginResult("unchanged", message + " turns it on", _ignore_local_settings(root), settled=on_purpose)
     if team:  # the committed file alone decides, whatever this person's own settings say
         settings = [SETTINGS["project"]] if any(_switch(root / SETTINGS["project"]).values()) else []
     else:
@@ -389,7 +409,7 @@ def precheck(root: Path, scope: str = "local") -> PluginResult | None:
     if found.entries is None and settings:
         message = (f"{PLUGIN_NAME} is enabled in {', '.join(settings)} (`claude plugin list` didn't answer: "
                    f"{found.why}); nothing to do")  # fmt: skip
-        return PluginResult("unchanged", message, _ignore_local_settings(root))
+        return PluginResult("unchanged", message, _ignore_local_settings(root), settled=False)
     return None
 
 
@@ -399,13 +419,22 @@ def _off_for_team(entry: dict, root: Path) -> bool:
     return entry.get("scope") == "project" and _here(entry, root) and not entry.get("enabled")
 
 
+def _turned_off(entry: dict, root: Path, scopes: tuple[str, ...] = SCOPES) -> bool:
+    """Does one of this repository's settings files say off, rather than not mention the plugin?"""
+    for scope in scopes:
+        said: dict[str, bool] = {}
+        for path in _settings_files(root, scope):
+            said |= _switch(path, entry["id"])
+        if said.get(entry["id"]) is False:
+            return True
+    return False
+
+
 def _turn_on_scope(entry: dict, root: Path) -> str:
     """The scope to turn it back on at. The narrowest settings file wins, so turning it on at the scope it was
     installed for fails when another one turns it off. For one person that is `local`, even when the committed
     settings turn it off: they are the team's."""
-    if any(_switch(_settings_file(root, scope), entry["id"]).get(entry["id"]) is False for scope in SCOPES):
-        return "local"
-    return entry.get("scope") or "local"
+    return "local" if _turned_off(entry, root) else entry.get("scope") or "local"
 
 
 @dataclass
@@ -446,13 +475,13 @@ def _settings_enabling(root: Path) -> list[str]:
     committed one and its local one, each overriding the one before."""
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     files = [("your user settings", config / "settings.json")]
-    files += [(SETTINGS[scope], _settings_file(root, scope)) for scope in ("project", "local")]
+    files += [(SETTINGS[scope], path) for scope in ("project", "local") for path in _settings_files(root, scope)]
     on: dict[str, list[str]] = {}
     for label, path in files:
         for plugin, enabled in _switch(path).items():
             on[plugin] = [*on.get(plugin, []), label] if enabled else []
     named = {label for labels in on.values() for label in labels}
-    return [label for label, _ in files if label in named]
+    return [label for label in dict.fromkeys(label for label, _ in files) if label in named]
 
 
 def unchecked(root: Path) -> str | None:
@@ -523,7 +552,8 @@ def beside(root: Path) -> str | None:
     entry = next((e for e in found.here if e.get("enabled") and e["id"] != PLUGIN_ID), None)
     if entry is None:
         return None
-    off = f"claude plugin disable {entry['id']} --scope {entry.get('scope') or 'local'}"
+    # `local` turns it off here whatever turns it on, and leaves the person's other projects alone
+    off = f"claude plugin disable {entry['id']} --scope local"
     return (f"{entry['id']} is already on here ({_where(entry)}). {PLUGIN_ID} would run beside it on this machine, so "
             f"SeamSpec's checks would run twice, until you turn that one off: `{off}`")  # fmt: skip
 
@@ -580,7 +610,7 @@ def remember(root: Path, result: PluginResult, scopes: tuple[str, ...], *, upgra
     if result.status == "failed":
         for scope in result.scopes or scopes:
             failures[scope] = {"message": result.message, "upgrade": upgrade, "version": __version__}
-    elif result.status in ("installed", "upgraded", "unchanged"):
+    elif result.status in ("installed", "upgraded") or (result.status == "unchanged" and result.settled):
         for scope in scopes:
             failures.pop(scope, None)
     else:
