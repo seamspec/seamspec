@@ -207,11 +207,17 @@ def _local_checks(root: Path, cfg: Any, records: dict[str, dict[str, Any]], repo
         report.add("warning", "pre-commit hook", "advisory mode, but SeamSpec's pre-commit hook is still installed "
                    "(it runs nothing in advisory mode): rerun `seamspec init` to remove it")  # fmt: skip
     report.checks.append("claude plugin")
-    for item in claude_plugin.upgrades(root):
+    unchecked = claude_plugin.unchecked(root)
+    if unchecked is not None:  # ✓ would say more than was checked (ADR-20261201-3f1a)
+        report.add("warning", "claude plugin", f"couldn't check the Claude Code plugin: `claude plugin list` "
+                   f"didn't answer ({unchecked}). Run it yourself, then rerun `seamspec doctor`")  # fmt: skip
+    for item in claude_plugin.upgrades(root) if unchecked is None else []:
         report.add("warning", "claude plugin",
                    f"the plugin in {claude_plugin.SETTINGS[item.scope]} is at {item.pinned_ref or 'no tag'} "
                    f"(version {item.version}), not this SeamSpec's: run `seamspec init --plugin`")  # fmt: skip
-    for failure in claude_plugin.unresolved_failures(root):  # init tried and failed (ADR-20261119-6b2e)
+    for failure in (
+        claude_plugin.unresolved_failures(root) if unchecked is None else []
+    ):  # init tried and failed (ADR-20261119-6b2e)
         upgrade, scope = failure["upgrade"], failure["scope"]
         commands = "; ".join(f"`{c}`" for c in claude_plugin.manual_commands(scope, upgrade=upgrade))
         report.add("warning", "claude plugin",

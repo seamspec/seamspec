@@ -28,7 +28,7 @@ import re
 import shlex
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import __version__
@@ -120,33 +120,125 @@ def _claude(root: Path, *args: str) -> tuple[bool, str]:
     return ok, message
 
 
-def _enabled_entries(root: Path) -> list[dict]:
-    """This plugin's enabled entries from `claude plugin list`, for any project; empty if that fails."""
+PLUGIN_NAME = PLUGIN_ID.split("@")[0]
+
+
+def _ours(entry: object, any_marketplace: bool) -> bool:
+    """SeamSpec's plugin: from SeamSpec's marketplace, or (`any_marketplace`) from any, such as a
+    development marketplace added from a checkout under another name (ADR-20261201-3f1a)."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+        return False
+    return entry["id"].split("@")[0] == PLUGIN_NAME if any_marketplace else entry["id"] == PLUGIN_ID
+
+
+def _listed(root: Path) -> tuple[list[dict] | None, str]:
+    """SeamSpec's entries from `claude plugin list --json`, enabled or not, from any marketplace, for any
+    project; (None, why) when Claude Code doesn't answer."""
     try:
         out = subprocess.run(
             ["claude", "plugin", "list", "--json"], cwd=root, capture_output=True, text=True, timeout=TIMEOUT_SECONDS
         )
-        plugins = json.loads(out.stdout) if out.returncode == 0 else []
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-        return []
-    plugins = plugins if isinstance(plugins, list) else []
-    return [p for p in plugins if isinstance(p, dict) and p.get("id") == PLUGIN_ID and p.get("enabled")]
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, str(exc)
+    if out.returncode != 0:
+        lines = [ln.strip() for ln in f"{out.stderr}\n{out.stdout}".splitlines() if ln.strip()]
+        return None, lines[-1] if lines else f"exit code {out.returncode}"
+    try:
+        plugins = json.loads(out.stdout)
+    except json.JSONDecodeError:
+        return None, "its output isn't JSON"
+    if not isinstance(plugins, list):
+        return None, "its output isn't a list"
+    return [p for p in plugins if _ours(p, any_marketplace=True)], ""
+
+
+def _enabled_entries(root: Path, any_marketplace: bool = False) -> list[dict]:
+    """This plugin's enabled entries from `claude plugin list`, for any project; empty if that fails."""
+    entries, _ = _listed(root)
+    return [p for p in entries or [] if _ours(p, any_marketplace) and p.get("enabled")]
+
+
+def _resolved(path: str | Path | None) -> Path | None:
+    try:
+        return Path(path).resolve() if path else None
+    except (OSError, RuntimeError):  # e.g. a loop of links in some other project's path
+        return None
 
 
 def _here(entry: dict, root: Path) -> bool:
-    return str(Path(entry.get("projectPath") or "/nonexistent").resolve()) == str(root.resolve())
+    """Was it installed for this very folder?"""
+    path = _resolved(entry.get("projectPath"))
+    return path is not None and path == _resolved(root)
+
+
+def _main_worktree(root: Path) -> Path | None:
+    """The main worktree of the repository `root` is in. Claude Code keeps `local` settings there for every
+    linked worktree, and ignores a linked worktree's own (checked with 2.1.296)."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, timeout=TIMEOUT_SECONDS,
+        )  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    common = Path(out.stdout.strip())
+    return _resolved(common.parent) if out.returncode == 0 and common.name == ".git" else None
+
+
+def _settings_file(root: Path, scope: str) -> Path:
+    """Where Claude Code keeps this repository's settings for the scope."""
+    own = root / SETTINGS[scope]
+    main = _main_worktree(root) if scope == "local" else None
+    return main / SETTINGS[scope] if main is not None and (main / SETTINGS[scope]).is_file() else own
+
+
+def _switch(path: Path, plugin: str | None = None) -> dict[str, bool]:
+    """The SeamSpec plugins (or just `plugin`) that a Claude Code settings file turns on or off. Read only."""
+    try:
+        enabled = json.loads(path.read_text(encoding="utf-8")).get("enabledPlugins")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    found = {str(k): bool(v) for k, v in enabled.items()} if isinstance(enabled, dict) else {}
+    return {k: v for k, v in found.items() if (k == plugin if plugin else k.split("@")[0] == PLUGIN_NAME)}
+
+
+def _reports_effect(entry: dict) -> bool:
+    """Newer Claude Code (2.1.296) says `projectEnabled`, and its `enabled` is the result for the folder it ran
+    in, whichever scope or folder the entry is for. Before that, `enabled` is only the entry's own."""
+    return isinstance(entry.get("projectEnabled"), bool)
+
+
+def _for_team(entry: dict, root: Path) -> bool:
+    """Do the committed settings turn it on for everyone here?"""
+    if _reports_effect(entry):
+        return entry["projectEnabled"]
+    return bool(entry.get("enabled")) and entry.get("scope") == "project" and _here(entry, root)
+
+
+def _applying(entries: list[dict], root: Path) -> list[dict]:
+    """The entries that count for this repository, on or off: this folder's and the user's first."""
+    main = _main_worktree(root) if any(_reports_effect(e) for e in entries) else None
+    own, shared = [], []
+    for e in entries:
+        if e.get("scope") == "user" or _here(e, root):
+            own.append(e)
+        elif not _reports_effect(e):
+            continue
+        elif main is not None and e.get("scope") == "local" and _here(e, main):
+            shared.append(e)  # this is a linked worktree of the folder it was installed for
+        elif e["projectEnabled"]:  # the committed settings reuse another folder's copy
+            shared.append({**e, "scope": "project"})
+        elif e.get("enabled"):
+            shared.append(e)
+    return own + shared
 
 
 def enabled_here(root: Path, scope: str = "local") -> bool:
-    """Is the plugin already enabled for this repository? For `local`, at any scope: it is on for this
-    user. For `project`, only in the committed settings: on for this user alone, the team still lacks
-    it (#97)."""
-    for p in _enabled_entries(root):
-        if scope == "project" and p.get("scope") != "project":
-            continue
-        if p.get("scope") == "user" or _here(p, root):
-            return True
-    return False
+    """Is the plugin already enabled for this repository, from any marketplace? For `local`, at any
+    scope: it is on for this user. For `project`, only in the committed settings: on for this user
+    alone, the team still lacks it (#97)."""
+    entries = _applying(_listed(root)[0] or [], root)
+    return any(_for_team(e, root) if scope == "project" else e.get("enabled") for e in entries)
 
 
 def commands(source: str, scope: str = "local") -> list[tuple[str, ...]]:
@@ -173,7 +265,7 @@ def _settings_pin(root: Path, scope: str) -> tuple[str, str] | None:
     """(url, ref) this repository's settings file pins the marketplace to, if it is a git source. Read
     only: changes always go through Claude Code's own CLI."""
     try:
-        settings = json.loads((root / SETTINGS[scope]).read_text(encoding="utf-8"))
+        settings = json.loads(_settings_file(root, scope).read_text(encoding="utf-8"))
         source = settings["extraKnownMarketplaces"][PLUGIN_ID.split("@")[1]]["source"]
         return (source["url"], source.get("ref") or "") if source["source"] == "git" else None
     except (OSError, ValueError, KeyError, TypeError):
@@ -195,19 +287,26 @@ def upgrades(root: Path) -> list[Upgrade]:
     # $SEAMSPEC_PLUGIN_MARKETPLACE can point anywhere, so only its ref says what it should be.
     version = None if os.environ.get(SOURCE_ENV, "").strip() else __version__
     found = []
-    for entry in _enabled_entries(root):
-        scope = entry.get("scope")
-        if scope not in pins or not _here(entry, root):
+    for scope in pins:
+        entry = _installed(root, scope)
+        if entry is None:
             continue
         if pins[scope][1] != target[1] or (version is not None and entry.get("version") != version):
             found.append(Upgrade(scope, pins[scope][1], str(entry.get("version")), source))
     return found
 
 
+def _installed(root: Path, scope: str) -> dict | None:
+    """The enabled `seamspec@seamspec` that Claude Code updates at this scope from this folder."""
+    folders = [root] + ([m] if scope == "local" and (m := _main_worktree(root)) is not None else [])
+    entries = [e for e in _enabled_entries(root) if e.get("scope") == scope]
+    return next((e for folder in folders for e in entries if _here(e, folder)), None)
+
+
 def _not_confirmed(root: Path, item: Upgrade) -> str | None:
     """Why this install can't be shown to match now, or None. Needs positive evidence: a failed
     `claude plugin list` must not read as "nothing left to move"."""
-    entry = next((e for e in _enabled_entries(root) if e.get("scope") == item.scope and _here(e, root)), None)
+    entry = _installed(root, item.scope)
     if entry is None:
         return f"{item.scope} scope: `claude plugin list` doesn't show it"
     if _settings_pin(root, item.scope) != _pinned(item.source):
@@ -240,8 +339,11 @@ def upgrade(root: Path, pending: list[Upgrade]) -> PluginResult:
 
 def _ignore_local_settings(root: Path) -> str | None:
     """`.claude/settings.local.json` holds this machine's checkout path: never commit it. Only when
-    the file exists, so a manual install, or an install that failed halfway, is covered too."""
-    if not (root / SETTINGS_LOCAL).exists():
+    the file exists, so a manual install, or an install that failed halfway, is covered too. From a linked
+    worktree, Claude Code writes it in the main one."""
+    if not (root / SETTINGS_LOCAL).exists() and not (
+        (root / ".git").is_file() and _settings_file(root, "local").exists()
+    ):
         return None
     return merge_gitignore(root, (SETTINGS_LOCAL,), "SeamSpec: Claude Code plugin enabled on this machine only")
 
@@ -264,10 +366,166 @@ def precheck(root: Path, scope: str = "local") -> PluginResult | None:
             f"the plugin comes from a folder on this machine ({source}), which can't go into the committed "
             f"{SETTINGS['project']}; it can be turned on for you only (`--plugin-scope local`)",
         )
-    if enabled_here(root, scope):
-        message = f"{PLUGIN_ID} is already enabled for {'everyone in ' if scope == 'project' else ''}this repository"
+    found = survey(root, fresh=True)
+    team = scope == "project"
+    on = [e for e in found.here if (_for_team(e, root) if team else e.get("enabled"))]
+    if on:
+        entry = on[0]
+        who = "everyone in " if team else ""
+        at = f"project scope{_version(entry)}" if team else _where(entry)
+        message = f"{entry['id']} is already enabled for {who}this repository ({at}); nothing to do"
+        return PluginResult("unchanged", message + _update_hint(entry), _ignore_local_settings(root))
+    off = [e for e in found.entries or [] if _off_for_team(e, root)] if team else found.here
+    if off:  # installed and turned off: a second copy would run beside it once someone turns it back on
+        entry = off[0]
+        at = f"project scope{_version(entry)}" if team else _where(entry)
+        turn_on = f"claude plugin enable {entry['id']} --scope {'project' if team else _turn_on_scope(entry, root)}"
+        message = f"{entry['id']} is installed for this repository ({at}) but turned off; `{turn_on}`"
+        return PluginResult("unchanged", message + " turns it on", _ignore_local_settings(root))
+    if team:  # the committed file alone decides, whatever this person's own settings say
+        settings = [SETTINGS["project"]] if any(_switch(root / SETTINGS["project"]).values()) else []
+    else:
+        settings = found.settings
+    if found.entries is None and settings:
+        message = (f"{PLUGIN_NAME} is enabled in {', '.join(settings)} (`claude plugin list` didn't answer: "
+                   f"{found.why}); nothing to do")  # fmt: skip
         return PluginResult("unchanged", message, _ignore_local_settings(root))
     return None
+
+
+def _off_for_team(entry: dict, root: Path) -> bool:
+    if _reports_effect(entry):
+        return _switch(root / SETTINGS["project"], entry["id"]).get(entry["id"]) is False
+    return entry.get("scope") == "project" and _here(entry, root) and not entry.get("enabled")
+
+
+def _turn_on_scope(entry: dict, root: Path) -> str:
+    """The scope to turn it back on at. The narrowest settings file wins, so turning it on at the scope it was
+    installed for fails when another one turns it off. For one person that is `local`, even when the committed
+    settings turn it off: they are the team's."""
+    if any(_switch(_settings_file(root, scope), entry["id"]).get(entry["id"]) is False for scope in SCOPES):
+        return "local"
+    return entry.get("scope") or "local"
+
+
+@dataclass
+class Survey:
+    """What Claude Code says about SeamSpec's plugin on this machine (ADR-20261201-3f1a)."""
+
+    entries: list[dict] | None  # every SeamSpec entry `claude plugin list` shows; None = it didn't answer
+    why: str = ""  # why it didn't answer
+    here: list[dict] = field(default_factory=list)  # entries that apply here: user scope, or this repository
+    elsewhere: int = 0  # other folders it's installed for
+    settings: list[str] = field(default_factory=list)  # fallback: settings files that enable one here
+
+
+_SURVEYS: dict[str, Survey] = {}
+
+
+def survey(root: Path, fresh: bool = False) -> Survey:
+    """`claude plugin list`, read for this repository; Claude Code's settings files when it doesn't answer.
+    Remembered per repository for this process, so the question after `precheck()` doesn't run it again."""
+    key = str(root.resolve())
+    if not fresh and key in _SURVEYS:
+        return _SURVEYS[key]
+    entries, why = _listed(root)
+    found = Survey(entries, why)
+    if entries is not None:
+        found.here = _applying(entries, root)
+        on = any(e.get("enabled") for e in found.here)
+        folders = {_resolved(e.get("projectPath")) for e in entries if e.get("scope") in SCOPES}
+        found.elsewhere = 0 if on else len(folders - {None, _resolved(root)})
+    else:
+        found.settings = _settings_enabling(root)
+    _SURVEYS[key] = found
+    return found
+
+
+def _settings_enabling(root: Path) -> list[str]:
+    """Claude Code settings files that turn a SeamSpec plugin on here: the user's, this repository's
+    committed one and its local one, each overriding the one before."""
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    files = [("your user settings", config / "settings.json")]
+    files += [(SETTINGS[scope], _settings_file(root, scope)) for scope in ("project", "local")]
+    on: dict[str, list[str]] = {}
+    for label, path in files:
+        for plugin, enabled in _switch(path).items():
+            on[plugin] = [*on.get(plugin, []), label] if enabled else []
+    named = {label for labels in on.values() for label in labels}
+    return [label for label, _ in files if label in named]
+
+
+def unchecked(root: Path) -> str | None:
+    """Why `doctor` can't say whether the plugin that is on here matches: Claude Code's error. None when it
+    answers, when nothing turns the plugin on here, or without `claude` (another host's user)."""
+    if shutil.which("claude") is None or not _settings_enabling(root):
+        return None
+    entries, why = _listed(root)
+    return why if entries is None else None
+
+
+def _version(entry: dict) -> str:
+    return f", v{entry['version']}" if entry.get("version") else ""
+
+
+def _where(entry: dict) -> str:
+    return f"{entry.get('scope') or 'unknown'} scope{_version(entry)}"
+
+
+def _older(version: object, than: str) -> bool:
+    """Is `version` an older release than `than`? False whenever either isn't a plain x.y.z."""
+    parts = [re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(v)) for v in (version, than)]
+    if not all(parts):
+        return False
+    a, b = (tuple(int(x) for x in m.groups()) for m in parts)  # type: ignore[union-attr]
+    return a < b
+
+
+def _update_hint(entry: dict) -> str:
+    """How to update an older copy that `init` didn't move (it runs `upgrades()` first): a user-scope install
+    covers every project on the machine, another marketplace is the person's own, and one with no pin in this
+    repository's settings follows a marketplace added elsewhere (ADR-20261105-bf19)."""
+    if not _older(entry.get("version"), __version__):
+        return ""
+    if entry["id"] == PLUGIN_ID and released():
+        scope = entry.get("scope") or "user"
+        steps = "; ".join(f"`claude plugin {' '.join(a)}`" for a in upgrade_commands(release_source(), scope))
+        return f". This SeamSpec is {__version__}: update it with {steps}"
+    return f". This SeamSpec is {__version__}: update it from the marketplace you installed it from"
+
+
+def question_context(root: Path) -> tuple[str | None, bool]:
+    """(a line to show before the install question, its default answer), from `survey()`."""
+    found = survey(root)
+    if found.entries is None:
+        return (
+            f"SeamSpec couldn't tell whether the plugin is already on here (`claude plugin list` didn't answer: "
+            f"{found.why}). If it is, answer no: a second copy would run its checks twice.",
+            False,
+        )
+    if other := beside(root):
+        return other, False
+    if on := next((e for e in found.here if e.get("enabled")), None):  # asked about the team only
+        return f"It is already on here for you ({_where(on)}). Yes turns it on for everyone in this repository.", True
+    if found.elsewhere:
+        n = found.elsewhere
+        return (
+            f"The SeamSpec plugin is installed on this machine for {n} other folder{'s' if n != 1 else ''}, "
+            "but not for this one. Yes turns it on here too.",
+            True,
+        )
+    return None, True
+
+
+def beside(root: Path) -> str | None:
+    """A warning when a SeamSpec plugin from another marketplace is on here: Claude Code would run both."""
+    found = survey(root)
+    entry = next((e for e in found.here if e.get("enabled") and e["id"] != PLUGIN_ID), None)
+    if entry is None:
+        return None
+    off = f"claude plugin disable {entry['id']} --scope {entry.get('scope') or 'local'}"
+    return (f"{entry['id']} is already on here ({_where(entry)}). {PLUGIN_ID} would run beside it on this machine, so "
+            f"SeamSpec's checks would run twice, until you turn that one off: `{off}`")  # fmt: skip
 
 
 def enable(root: Path, scope: str = "local") -> PluginResult:

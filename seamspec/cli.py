@@ -442,6 +442,7 @@ def _init_plugin(root: Path, wanted: bool | None, scope: str | None = None) -> N
         source = claude_plugin.marketplace_source()
         assert source is not None  # precheck() checked it
         if wanted is None:
+            context, default = claude_plugin.question_context(root)
             typer.echo(PLUGIN_SCREEN)
             for args in claude_plugin.commands(source, scope or "local"):
                 typer.echo(f"  claude plugin {' '.join(args)}")
@@ -451,10 +452,12 @@ def _init_plugin(root: Path, wanted: bool | None, scope: str | None = None) -> N
                 + " Claude Code would also record the install in its config directory (normally"
                 " ~/.claude/plugins/); nothing is turned on elsewhere."
             )
+            if context:
+                typer.echo(context)
             if not typer.confirm(
                 "Install the SeamSpec plugin for Claude Code in this repository?"
                 " (Skip it if you don't use Claude Code.)",
-                default=True,
+                default=default,
             ):
                 typer.echo("Claude Code plugin: not installed. Run `seamspec init --plugin` any time.")
                 return
@@ -464,6 +467,8 @@ def _init_plugin(root: Path, wanted: bool | None, scope: str | None = None) -> N
                     typer.echo("SeamSpec will run these instead:")
                     for args in claude_plugin.commands(source, scope):
                         typer.echo(f"  claude plugin {' '.join(args)}")
+        elif other := claude_plugin.beside(root):
+            typer.echo(other)
         result = claude_plugin.enable(root, scope or "local")
     claude_plugin.remember(root, result, (scope or "local",))
     typer.echo(f"Claude Code plugin: {result.status} ({result.message})")
