@@ -410,10 +410,10 @@ def _toml_edit(text: str, spec: _TomlSpec, root_level: bool = False) -> tuple[st
 
 
 def _ini_parse(text: str, inline: bool = False) -> configparser.RawConfigParser:
-    """`inline`: `#` or `;` after whitespace starts a comment, as pylint reads it (flake8 and isort don't)."""
+    """`inline`: `#` or `;` after whitespace starts a comment, as pylint reads it (flake8 and isort don't).
+    Option names come out in lower case, as all three read them."""
     prefixes = ("#", ";") if inline else None
     parser = configparser.RawConfigParser(interpolation=None, strict=False, inline_comment_prefixes=prefixes)
-    parser.optionxform = str  # type: ignore[assignment,method-assign]
     parser.read_string(text)
     return parser
 
@@ -445,7 +445,7 @@ def _ini_edit(
     if where := _in_block(text, offset - 1):
         raise _Refused(f"its [{section}] section is inside {where}'s marked block, which SeamSpec never edits")
     end = next((i for i in range(at + 1, len(lines)) if any_header.match(lines[i])), len(lines))
-    key_re = re.compile(rf"^({'|'.join(re.escape(k) for k in keys)})[ \t]*[=:]")
+    key_re = re.compile(rf"^({'|'.join(re.escape(k) for k in keys)})[ \t]*[=:]", re.IGNORECASE)
     key_at = next((i for i in range(at + 1, end) if key_re.match(lines[i])), None)
     if key_at is None:
         if inherited := next((k for k in keys if k in old.get(section, {})), None):  # from [DEFAULT]
@@ -461,7 +461,7 @@ def _ini_edit(
             raise _Refused("the edit would change more than the exclusion")
         return "added", new, line
     key_match = key_re.match(lines[key_at])
-    written = key_match.group(1)
+    written = key_match.group(1).lower()
     last = key_at
     for i in range(key_at + 1, end):
         if lines[i].strip() and lines[i][:1] in " \t" and not lines[i].lstrip().startswith(("#", ";")):
@@ -957,7 +957,8 @@ def _ignore_line(entry: str) -> str:
     """A `.gitignore`-style line. Without a `/` before the last character it would match at any depth, which is
     right for `.seamspec/` only (another SeamSpec project below this one)."""
     line = re.sub(r"\\([{}])", r"\1", _glob(entry))  # braces mean nothing in this syntax
-    return line if entry == f"{SEAMSPEC_DIR}/" or "/" in entry[:-1] else f"/{line}"
+    anchored = "/" in entry[:-1] and entry[0] not in "#!"  # a comment, or a line that brings files back
+    return line if entry == f"{SEAMSPEC_DIR}/" or anchored else f"/{line}"
 
 
 def _shown(entries: list[str]) -> str:
@@ -975,29 +976,32 @@ def _git_top(root: Path) -> Path:
     return next((d for d in (root, *root.parents) if (d / ".git").exists()), root)
 
 
-_GATE_STEP = "seamspec verify"
 ALWAYS_RUN = "`always_run: true` to the step that runs `seamspec verify`"
+_SEAMSPEC_COMMAND = re.compile(r"(?<![\w./\\-])seamspec(?![\w/])")
 
 
 def _gate_can_be_skipped(text: str) -> bool:
     """Is there a SeamSpec step in this pre-commit config without `always_run: true`? pre-commit skips a step
     that is left with no files, so with SeamSpec's files excluded, a commit that changes only a locked rule
-    would go unchecked (Copilot, PR #130)."""
+    would go unchecked (Copilot, PR #130). `seamspec` and `verify` can be apart (`args:`, a folded `entry:`),
+    so a step that has both words is taken for one, and so are both words outside any step SeamSpec can read."""
     lines = [re.sub(r"(^|[ \t])#.*$", "", ln).rstrip() for ln in text.splitlines()]
     indent = lambda ln: len(ln) - len(ln.lstrip())  # noqa: E731
+    is_gate = lambda part: _SEAMSPEC_COMMAND.search(part) and re.search(r"\bverify\b", part)  # noqa: E731
+    rest = list(lines)
     for at, line in enumerate(lines):
-        if _GATE_STEP not in line:
+        if not (item := re.match(r"([ \t]*)-[ \t]+", line)):
             continue
-        inside = indent(line) if not line.lstrip().startswith("- ") else indent(line) + 1
-        first = next((i for i in range(at, -1, -1)
-                      if lines[i].lstrip().startswith("- ") and indent(lines[i]) < inside), None)  # fmt: skip
-        if first is None:
+        end = next((i for i in range(at + 1, len(lines)) if lines[i] and indent(lines[i]) <= len(item.group(1))),
+                   len(lines))  # fmt: skip
+        keys = [" " * item.end() + line[item.end() :], *lines[at + 1 : end]]  # the dash is where a space would be
+        own = [ln for ln in keys if indent(ln) == item.end()]
+        if not any(ln.lstrip().startswith("id:") for ln in own):
+            continue  # not a step: a repository, or an item in a step's own list
+        if is_gate("\n".join(keys)) and not any(re.match(r"[ \t]*always_run:[ \t]+true$", ln, re.I) for ln in own):
             return True
-        last = next((i for i in range(first + 1, len(lines)) if lines[i] and indent(lines[i]) <= indent(lines[first])),
-                    len(lines))  # fmt: skip
-        if not any(re.match(r"[ \t]*(?:- )?[ \t]*always_run:[ \t]+true$", ln) for ln in lines[first:last]):
-            return True
-    return False
+        rest[at:end] = [""] * (end - at)
+    return bool(is_gate("\n".join(rest)))
 
 
 def _precommit(root: Path, texts: dict[str, str], wanted: list[str]) -> Exclusion | None:
@@ -1124,17 +1128,34 @@ def _enclosing(text: str, start: int, end: int) -> str | None:
 _JS_EXPORT = re.compile(r"\bexport\s+default\s+|\bmodule\.exports\s*=\s*|\bexport\s*=\s*")
 
 
-def _exported_from(text: str) -> int:
-    """Where the exported config starts in a JavaScript file (after `export default`, or where the name it
-    exports is set); the end when there is none. An ignore list before that may never be used."""
+def _statement_end(text: str, start: int) -> int:
+    """Where the JavaScript statement that `start` is in ends: a `;`, or the next line that starts another one."""
+    depth, at = 0, start
+    token = re.compile(rf"{_JS_STRING}|[(\[{{]|[)\]}}]|;|\n\s*(?=(?:const|let|var|export|import|function|class)\b)")
+    while m := token.search(text, at):
+        found, at = m.group(), m.end()
+        if found in ("(", "[", "{"):
+            depth += 1
+        elif found in (")", "]", "}"):
+            depth -= 1
+        elif depth <= 0 and found[0] in ";\n":
+            return m.start()
+    return len(text)
+
+
+def _exported(text: str) -> tuple[int, int]:
+    """Start and end of the exported config in a JavaScript file (what follows `export default`, or what the
+    name it exports is set to). An ignore list anywhere else may never be used."""
     export = _JS_EXPORT.search(text)
     if export is None:
-        return len(text)
-    name = re.compile(r"([A-Za-z_$][\w$]*)\s*(?:;|$)").match(text, export.end())
-    if name is None:
-        return export.end()
-    declared = re.search(rf"\b(?:const|let|var)\s+{re.escape(name.group(1))}\b[^=;]*=", text)
-    return declared.end() if declared else len(text)
+        return 0, 0
+    start = export.end()
+    if name := re.compile(r"([A-Za-z_$][\w$]*)\s*(?:;|$)").match(text, start):
+        declared = re.search(rf"\b(?:const|let|var)\s+{re.escape(name.group(1))}\b[^=;]*=", text)
+        if declared is None:
+            return 0, 0
+        start = declared.end()
+    return start, _statement_end(text, start)
 
 
 def _eslint_skips(text: str, wanted: list[str], code: bool) -> bool:
@@ -1142,7 +1163,7 @@ def _eslint_skips(text: str, wanted: list[str], code: bool) -> bool:
     `globalIgnores([…])`), or an old config's `ignorePatterns`."""
     text = _JS_COMMENT.sub(lambda m: m.group(1) or " ", text)
     skipped: set[str] = set()
-    for m in _ESLINT_LIST.finditer(text, _exported_from(text) if code else 0):
+    for m in _ESLINT_LIST.finditer(text, *(_exported(text) if code else (0, len(text)))):
         items = [i[1:-1] for i in re.findall(_JS_STRING, m.group(2))]
         if any(i.startswith("!") for i in items):
             return False
@@ -1196,9 +1217,10 @@ def _js_notes(root: Path, wanted: list[str]) -> list[Exclusion]:
             else:
                 old = json.dumps(_package_json(root).get(key or "", {})) if rel == "package.json" else text
                 ignore = _read(root, ".eslintignore", {}) or ""
-                ok = (rel != ".eslintignore" and _eslint_skips(old, wanted, code=rel.endswith("js"))) or len(
-                    _ignored(ignore, wanted)
-                ) == len(wanted)
+                ok = len(_ignored(ignore, wanted)) == len(wanted)
+                if not ok and rel != ".eslintignore" and not re.search(r"^!", ignore, re.MULTILINE):
+                    # a `!` in .eslintignore wins over the config's own patterns
+                    ok = _eslint_skips(old, wanted, code=rel.endswith("js"))
         except _Unreadable as exc:
             out.append(Exclusion(tool, exc.rel, "manual", hand, str(exc)))
             continue
@@ -1230,6 +1252,9 @@ def _off_limits(root: Path, rel: str, runners: dict[str, Any]) -> str | None:
     confirmed = {(root / f).resolve() for r in runners.values() for f in getattr(r, "config_files", None) or []}
     if (root / rel).resolve() in confirmed:  # its fingerprint is confirmed by a person (§12.2)
         return "it is one of your test runner's settings files; confirm the change in `seamspec review`"
+    data = (root / rel).read_bytes() if (root / rel).is_file() else b""
+    if data.count(b"\r\n") not in (0, data.count(b"\n")):  # writing would change every line of one kind
+        return "it mixes Windows and Unix line endings"
     return None
 
 

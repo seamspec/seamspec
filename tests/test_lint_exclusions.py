@@ -860,6 +860,9 @@ def test_prettierignore_that_brings_proposed_tests_back_isnt_covered(tmp_path: P
         ("eslint.config.js", 'export default [{name: "x", ignores: ["dist/", "**/.seamspec/**"]}];\n', "covered"),
         ("eslint.config.js", 'const x = {ignores: [".seamspec/"]};\nexport default [];\n', "manual"),
         ("eslint.config.js", 'const c = [{ignores: [".seamspec/"]}];\nexport default c;\n', "covered"),
+        ("eslint.config.js", 'const c = [];\nconst x = {ignores: [".seamspec/"]};\nexport default c;\n', "manual"),
+        ("eslint.config.js", 'const c = []\nconst x = {ignores: [".seamspec/"]}\nexport default c\n', "manual"),
+        ("eslint.config.js", 'const c = [\n  {ignores: [".seamspec/"]},\n]\nexport default c\n', "covered"),
         (".eslintrc.js", 'module.exports = {ignorePatterns: [".seamspec/"]};\n', "covered"),
         ("eslint.config.js", 'export default defineConfig([globalIgnores([".seamspec/"])]);\n', "covered"),
         (".eslintrc.json", '{"ignorePatterns": [".seamspec"], "rules": {}}\n', "covered"),
@@ -920,7 +923,8 @@ def test_an_ignore_file_alone_means_prettier_is_used(tmp_path: Path) -> None:
     assert statuses(run(root)) == {"prettier": "updated"}
 
 
-@pytest.mark.parametrize("folder", ["seamspec-tests", "tests/team's-seamspec", "tests/[team]/seamspec", "a*b/seamspec"])
+@pytest.mark.parametrize("folder", ["seamspec-tests", "tests/team's-seamspec", "tests/[team]/seamspec", "a*b/seamspec",
+                                    "#scratch/seamspec", "!scratch/seamspec"])  # fmt: skip
 def test_folder_names_are_taken_literally(tmp_path: Path, folder: str) -> None:
     runners = js_runner(harness_dir=folder, filename="{id}.test.ts")
     root = project(tmp_path, {".pre-commit-config.yaml": "repos: []\n", ".prettierrc": "{}\n"})
@@ -999,3 +1003,64 @@ def test_a_config_above_the_project_is_reported_with_paths_from_there(tmp_path: 
     assert item.path == "../../.pre-commit-config.yaml" and "exclude: '^services/api/\\.seamspec/'" in item.line
     (top / ".pre-commit-config.yaml").write_text("exclude: '^services/api/\\.seamspec/'\nrepos: []\n")
     assert untouched(api) == {"pre-commit": "covered"}
+
+
+# --- Copilot's third round --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "added", "command"),
+    [
+        (".flake8", "[flake8]\nExtend-Exclude = build\n", ",.seamspec", ["flake8", "."]),
+        (".isort.cfg", "[settings]\nExtend_Skip = build\n", ",.seamspec", ["isort", "--check", "."]),
+        (".pylintrc", "[MAIN]\nIgnore-Paths = .*build.*\n", f",{le.PYLINT_PATTERN}", ["pylint", "--recursive=y", "."]),
+    ],
+)
+def test_option_names_in_capitals_are_extended(
+    tmp_path: Path, name: str, text: str, added: str, command: list[str]
+) -> None:
+    """All three read option names in any case; flake8 and pylint refuse a file that sets one twice."""
+    code = {
+        f"{d}/{f}.py": "import sys\nimport os\n" for d, f in (("src", "s"), ("build", "b"), (".seamspec/tests", "t"))
+    }
+    root = project(tmp_path, {name: text, **code})
+    assert list(statuses(run(root)).values()) == ["updated"]
+    assert (root / name).read_text() == text.rstrip("\n") + added + "\n"
+    out = subprocess.run([tool(command[0]), *command[1:]], cwd=root, capture_output=True, text=True)
+    said = out.stdout + out.stderr
+    assert "s.py" in said and "b.py" not in said and "t.py" not in said, said
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "        entry: seamspec\n        args: [verify, --all, --gate]\n",
+        "        entry: seamspec\n        args:\n          - verify\n          - --gate\n",
+        "        entry: >-\n          seamspec\n          verify --all --gate\n",
+        "        entry: uv run seamspec verify --gate\n        args:\n          - always_run: true\n",
+    ],
+)
+def test_the_seamspec_step_is_found_however_its_written(tmp_path: Path, step: str) -> None:
+    head = "repos:\n  - repo: local\n    hooks:\n      - id: rules\n        language: system\n"
+    root = project(tmp_path, {".pre-commit-config.yaml": head + step})
+    assert untouched(root) == {"pre-commit": "manual"} and "always_run" in le.plan(root).items[0].line
+    (root / ".pre-commit-config.yaml").write_text(head + step + "        always_run: true\n")
+    assert statuses(run(root)) == {"pre-commit": "added"}
+
+
+def test_a_seamspec_step_in_a_form_that_cant_be_read_isnt_trusted(tmp_path: Path) -> None:
+    flow = "repos:\n  - repo: local\n    hooks: [{id: x, entry: seamspec verify, always_run: true}]\n"
+    assert untouched(project(tmp_path, {".pre-commit-config.yaml": flow})) == {"pre-commit": "manual"}
+    other = "repos:\n  - repo: local\n    hooks:\n      - id: verify\n        exclude: ^[.]seamspec/\n"
+    assert statuses(run(project(tmp_path / "b", {".pre-commit-config.yaml": other}))) == {"pre-commit": "added"}
+
+
+def test_an_eslintignore_that_brings_files_back_wins(tmp_path: Path) -> None:
+    files = {".eslintrc.json": '{"ignorePatterns": [".seamspec/"]}\n', ".eslintignore": "!.seamspec/tests/\n"}
+    assert untouched(project(tmp_path, files)) == {"eslint": "manual"}
+
+
+def test_mixed_line_endings_are_left_alone(tmp_path: Path) -> None:
+    root = project(tmp_path, {})
+    (root / "pyproject.toml").write_bytes(b"[tool.ruff]\r\nline-length = 100\n")
+    assert untouched(root) == {"ruff": "manual"}
