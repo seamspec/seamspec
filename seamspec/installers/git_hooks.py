@@ -188,7 +188,9 @@ def install_pre_commit(root: Path) -> HookResult:
         return HookResult(
             "manual",
             message=f"{manager} manages your git hooks: add a pre-commit step that runs `{GATE}` "
-            f"from {prefix.rstrip('/') or 'the repo root'}.",
+            f"from {prefix.rstrip('/') or 'the repo root'}."
+            # it is left with no files when a commit changes only `.seamspec/`, which init excludes (ADR-20261201-7c4e)
+            + (" Give it `always_run: true` and `pass_filenames: false`." if manager == "pre-commit" else ""),
         )
     hooks_dir = (root / hooks) if not os.path.isabs(hooks) else Path(hooks)
     path = hooks_dir / "pre-commit"

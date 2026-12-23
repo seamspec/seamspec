@@ -858,6 +858,9 @@ def test_prettierignore_that_brings_proposed_tests_back_isnt_covered(tmp_path: P
         ("eslint.config.js", '// {ignores: [".seamspec/"]}\nexport default [];\n', "manual"),
         ("eslint.config.js", 'export default [{ignores: [".seamspec/", "!.seamspec/tests/"]}];\n', "manual"),
         ("eslint.config.js", 'export default [{name: "x", ignores: ["dist/", "**/.seamspec/**"]}];\n', "covered"),
+        ("eslint.config.js", 'const x = {ignores: [".seamspec/"]};\nexport default [];\n', "manual"),
+        ("eslint.config.js", 'const c = [{ignores: [".seamspec/"]}];\nexport default c;\n', "covered"),
+        (".eslintrc.js", 'module.exports = {ignorePatterns: [".seamspec/"]};\n', "covered"),
         ("eslint.config.js", 'export default defineConfig([globalIgnores([".seamspec/"])]);\n', "covered"),
         (".eslintrc.json", '{"ignorePatterns": [".seamspec"], "rules": {}}\n', "covered"),
         ("biome.json", '{"files": {"includes": [".seamspec/**"]}}\n', "manual"),
@@ -873,7 +876,7 @@ def test_eslint_and_biome_must_really_ignore_the_folder(tmp_path: Path, name: st
 
 def test_tests_kept_beside_the_projects_own_are_excluded_by_name(tmp_path: Path) -> None:
     shared = js_runner(harness_dir="tests", filename="seamspec_{id}.test.ts")
-    assert le.js_harnesses(shared) == ["tests/seamspec_inv_*.test.ts"]
+    assert le.js_harnesses(shared) == ["tests/seamspec_{id}.test.ts"]
     root = project(tmp_path, {".pre-commit-config.yaml": "repos: []\n", ".prettierrc": "{}\n"})
     run(root, shared)
     first = (root / ".pre-commit-config.yaml").read_text().splitlines()[0]
@@ -883,7 +886,116 @@ def test_tests_kept_beside_the_projects_own_are_excluded_by_name(tmp_path: Path)
         "tests/seamspec_inv_1a2b3c4d.test.ts": True,
         ".seamspec/tests/x.py": True,
         "tests/app.test.ts": False,
+        "tests/seamspec_inv_parser.test.ts": False,  # a project's own test, not a rule id
         "src/tests/seamspec_inv_1a2b3c4d.test.ts": False,
     }.items():
         assert bool(pattern.search(path)) == skipped and ignore.match_file(path) == skipped, path
     assert statuses(le.plan(root, shared)) == {"pre-commit": "covered", "prettier": "covered"}
+
+
+# --- Copilot's second round -------------------------------------------------------------------------------
+
+
+def test_a_regex_on_two_toml_lines_but_one_real_line_is_left_alone(tmp_path: Path) -> None:
+    """A line break would switch black to verbose mode, where the space in the folder's name is ignored."""
+    text = '[tool.black]\nextend-exclude = """\\\n^/generated files/"""\n'
+    assert untouched(project(tmp_path, {"pyproject.toml": text})) == {"black": "manual"}
+
+
+def test_a_quoted_toml_key_is_extended(tmp_path: Path) -> None:
+    root = project(tmp_path, {"pyproject.toml": '[tool.ruff]\n"extend-exclude" = ["build"]\n'})
+    assert statuses(run(root)) == {"ruff": "updated"}
+    assert (root / "pyproject.toml").read_text() == '[tool.ruff]\n"extend-exclude" = ["build", ".seamspec"]\n'
+
+
+def test_a_runners_settings_file_reached_through_a_link_is_left_alone(tmp_path: Path) -> None:
+    root = project(tmp_path, {"pyproject.toml": "[tool.ruff]\n"})
+    (root / "runner.toml").symlink_to("pyproject.toml")
+    runners = {"pytest": RunnerCfg(cmd=["pytest"], filename="test_{id}.py", config_files=["runner.toml"])}
+    assert untouched(root, runners) == {"ruff": "manual"}
+
+
+def test_an_ignore_file_alone_means_prettier_is_used(tmp_path: Path) -> None:
+    root = project(tmp_path, {".prettierignore": "dist\n"})
+    assert statuses(run(root)) == {"prettier": "updated"}
+
+
+@pytest.mark.parametrize("folder", ["seamspec-tests", "tests/team's-seamspec", "tests/[team]/seamspec", "a*b/seamspec"])
+def test_folder_names_are_taken_literally(tmp_path: Path, folder: str) -> None:
+    runners = js_runner(harness_dir=folder, filename="{id}.test.ts")
+    root = project(tmp_path, {".pre-commit-config.yaml": "repos: []\n", ".prettierrc": "{}\n"})
+    run(root, runners)
+    first = (root / ".pre-commit-config.yaml").read_text().splitlines()[0]
+    pattern = re.compile(le._yaml_scalar(first.removeprefix("exclude: ")) or "$x")
+    ignore = pathspec.GitIgnoreSpec.from_lines((root / ".prettierignore").read_text().splitlines())
+    rule = "/inv_1a2b3c4d.test.ts"
+    for path, skipped in {
+        folder + rule: True,
+        f"packages/ui/{folder}{rule}": False,
+        "tests/t/seamspec" + rule: False,
+        "axb/seamspec" + rule: False,
+    }.items():
+        assert bool(pattern.search(path)) == skipped and ignore.match_file(path) == skipped, path
+    assert statuses(le.plan(root, runners)) == {"pre-commit": "covered", "prettier": "covered"}
+
+
+GATE_STEP = """repos:
+  - repo: local
+    hooks:
+      - id: seamspec
+        name: seamspec
+        language: system
+        entry: {entry}
+        pass_filenames: false{extra}
+      - id: other
+        name: other
+        language: system
+        entry: "true"
+        always_run: true
+"""
+
+
+@pytest.mark.parametrize("exclude", ["", "exclude: ^[.]seamspec/\n"])
+def test_seamspecs_own_pre_commit_step_must_always_run(tmp_path: Path, exclude: str) -> None:
+    text = exclude + GATE_STEP.format(entry="seamspec verify --all --gate", extra="")
+    root = project(tmp_path, {".pre-commit-config.yaml": text})
+    assert untouched(root) == {"pre-commit": "manual"}
+    assert le.plan(root).items[0].line.startswith("`always_run: true` to the step that runs `seamspec verify`")
+    fixed = exclude + GATE_STEP.format(entry="seamspec verify --all --gate", extra="\n        always_run: true  # yes")
+    (root / ".pre-commit-config.yaml").write_text(fixed)
+    assert statuses(run(root)) == {"pre-commit": "covered" if exclude else "added"}
+
+
+def test_the_real_pre_commit_runs_the_gate_when_only_a_rule_changed(tmp_path: Path) -> None:
+    """Why `always_run` matters: without it pre-commit skips the step, and a changed rule gets through."""
+    bin_ = project(tmp_path / "bin", {"seamspec": "#!/bin/sh\necho GATE RAN\n"})
+    (bin_ / "seamspec").chmod(0o755)
+    env = {**os.environ, "PRE_COMMIT_HOME": str(tmp_path / "pc"), "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}"}
+
+    def commit_a_rule(name: str, extra: str) -> str:
+        config = "exclude: '^[.]seamspec/'\n" + GATE_STEP.format(entry="seamspec verify --all --gate", extra=extra)
+        root = project(tmp_path / name, {".pre-commit-config.yaml": config})
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", str(root)]
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "x"], check=True)
+        project(tmp_path / name, {".seamspec/tests/test_inv_1a2b3c4d.py": LOCKED})
+        subprocess.run([*git, "add", "-A"], check=True)
+        out = subprocess.run(
+            [tool("pre-commit"), "run", "--verbose"], cwd=root, env=env, capture_output=True, text=True
+        )
+        return out.stdout
+
+    assert "GATE RAN" not in commit_a_rule("a", "")
+    assert "GATE RAN" in commit_a_rule("b", "\n        always_run: true")
+
+
+def test_a_config_above_the_project_is_reported_with_paths_from_there(tmp_path: Path) -> None:
+    top = project(tmp_path, {".pre-commit-config.yaml": "repos: []\n", "services/api/x.py": ""})
+    subprocess.run(["git", "init", "-q", str(top)], check=True)
+    api = top / "services/api"
+    assert untouched(api) == {"pre-commit": "manual"}
+    item = le.plan(api).items[0]
+    assert item.path == "../../.pre-commit-config.yaml" and "exclude: '^services/api/\\.seamspec/'" in item.line
+    (top / ".pre-commit-config.yaml").write_text("exclude: '^services/api/\\.seamspec/'\nrepos: []\n")
+    assert untouched(api) == {"pre-commit": "covered"}
