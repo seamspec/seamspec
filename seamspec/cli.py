@@ -474,7 +474,7 @@ def _init_plugin(root: Path, wanted: bool | None, scope: str | None = None) -> N
     typer.echo(f"Claude Code plugin: {result.status} ({result.message})")
     if result.status == "failed":
         _echo_manual_install(result.scopes or (scope or "local",))
-    _echo_ignored(result.gitignore)
+    _echo_ignored(root, result.gitignore)
     if result.status == "installed":
         typer.echo("  Start a new Claude Code session (or run /reload-plugins) to load it.")
         if scope == "project":
@@ -484,11 +484,11 @@ def _init_plugin(root: Path, wanted: bool | None, scope: str | None = None) -> N
             )
 
 
-def _echo_ignored(status: str | None) -> None:
-    if status == "excluded":
-        typer.echo(f"  updated   {claude_plugin.EXCLUDE} ({claude_plugin.SETTINGS_LOCAL}, in the main worktree)")
-    elif status in ("created", "updated"):
+def _echo_ignored(root: Path, status: str | None) -> None:
+    if status in ("created", "updated"):
         typer.echo(f"  {status:<9} .gitignore ({claude_plugin.SETTINGS_LOCAL})")
+    if note := claude_plugin.ignore_main_settings(root):
+        typer.echo(f"  {note}")
 
 
 def _echo_manual_install(scopes: tuple[str, ...], *, upgrade: bool = False) -> None:
@@ -516,7 +516,7 @@ def _init_plugin_upgrade(root: Path, pending: list[claude_plugin.Upgrade], wante
     typer.echo(f"Claude Code plugin: {result.status} ({result.message})")
     if result.status == "failed":
         _echo_manual_install(result.scopes or tuple(item.scope for item in pending), upgrade=True)
-    _echo_ignored(result.gitignore)
+    _echo_ignored(root, result.gitignore)
     if result.status == "upgraded":
         typer.echo("  Restart Claude Code to load it.")
         if any(item.scope == "project" for item in pending):

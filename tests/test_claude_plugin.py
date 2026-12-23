@@ -620,8 +620,8 @@ def test_real_claude_cli_moves_the_pin_and_updates_the_plugin(
     assert claude_plugin.upgrades(project) == []
     settings = json.loads((project / ".claude/settings.local.json").read_text())
     assert settings["extraKnownMarketplaces"]["seamspec"]["source"]["ref"] == "v1.0.1"
-    versions = [p["version"] for p in claude_plugin._enabled_entries(project)]
-    assert versions == ["1.0.1"]
+    entries, _ = claude_plugin._listed(project)
+    assert [(p["version"], p["enabled"]) for p in entries or []] == [("1.0.1", True)]
 
 
 @pytest.mark.skipif(shutil.which("claude") is None, reason="Claude Code CLI not installed")
@@ -633,6 +633,7 @@ def test_real_claude_cli_shares_a_local_install_with_a_linked_worktree(
     assert claude_plugin.install(project).status == "installed"
     here = claude_plugin.precheck(linked)
     assert here is not None and here.status == "unchanged" and "already enabled" in here.message
+    claude_plugin.ignore_main_settings(linked)
     ignored = ["git", "-C", str(project), "check-ignore", "-q", ".claude/settings.local.json"]
     assert subprocess.run(ignored).returncode == 0
     monkeypatch.setenv(claude_plugin.SOURCE_ENV, f"{plugin_server}#v1.0.1")  # moved from the linked worktree
@@ -1132,3 +1133,49 @@ def test_another_marketplaces_user_copy_is_turned_off_only_here(
     listing(tmp_path, project, {**MINE, "id": "seamspec@my-dev", "scope": "user"})
     out = init(project, "--plugin", "--plugin-scope", "project")
     assert "`claude plugin disable seamspec@my-dev --scope local`" in out
+
+
+def test_a_main_gitignore_that_brings_the_file_back_is_reported(
+    fake_claude: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    linked = worktree(project, tmp_path)
+    switches(project / ".claude", "settings.local.json", seamspec=True)
+    (project / ".gitignore").write_text("!.claude/**\n")
+    for _ in range(2):  # and again on the next run, though the exclude line is there by then
+        note = claude_plugin.ignore_main_settings(linked) or ""
+        assert note.startswith("by hand") and str(project.resolve() / ".gitignore") in note
+    (project / ".gitignore").write_text("!.claude/**\n.claude/settings.local.json\n")
+    assert claude_plugin.ignore_main_settings(linked) is None
+
+
+def test_a_project_in_a_subfolder_protects_both_files(
+    fake_claude: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    api = project / "services/api"
+    for folder in (project, api):
+        switches(folder / ".claude", "settings.local.json", seamspec=True)
+    listing(tmp_path, api, MINE)
+    out = init(api)
+    assert ".gitignore (.claude/settings.local.json)" in out and "updated   .git/info/exclude" in out
+    status = ["git", "-C", str(project), "status", "--short", "-uall"]
+    assert "settings.local.json" not in subprocess.run(status, capture_output=True, text=True).stdout
+
+
+@pytest.mark.skipif(shutil.which("claude") is None, reason="Claude Code CLI not installed")
+def test_real_claude_cli_moves_the_teams_pin_when_its_off_for_this_person(
+    project: Path, plugin_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(claude_plugin, "shareable", lambda source: True)
+    monkeypatch.setenv(claude_plugin.SOURCE_ENV, f"{plugin_server}#v1.0.0")
+    assert claude_plugin.install(project, "project").status == "installed"
+    off = ["claude", "plugin", "disable", "seamspec@seamspec", "--scope", "local"]
+    assert subprocess.run(off, cwd=project, capture_output=True).returncode == 0
+    monkeypatch.setenv(claude_plugin.SOURCE_ENV, f"{plugin_server}#v1.0.1")
+    assert [(u.scope, u.version) for u in claude_plugin.upgrades(project)] == [("project", "1.0.0")]
+    moved = claude_plugin.install(project, "project")
+    assert moved.status == "upgraded", moved.message
+    assert claude_plugin.upgrades(project) == []
+    assert not claude_plugin.enabled_here(project) and claude_plugin.enabled_here(project, "project")

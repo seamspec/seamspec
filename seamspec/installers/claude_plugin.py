@@ -126,12 +126,10 @@ def _claude(root: Path, *args: str) -> tuple[bool, str]:
 PLUGIN_NAME = PLUGIN_ID.split("@")[0]
 
 
-def _ours(entry: object, any_marketplace: bool) -> bool:
-    """SeamSpec's plugin: from SeamSpec's marketplace, or (`any_marketplace`) from any, such as a
-    development marketplace added from a checkout under another name (ADR-20261201-3f1a)."""
-    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
-        return False
-    return entry["id"].split("@")[0] == PLUGIN_NAME if any_marketplace else entry["id"] == PLUGIN_ID
+def _ours(entry: object) -> bool:
+    """SeamSpec's plugin, from any marketplace: a development one added from a checkout under another name
+    counts too (ADR-20261201-3f1a)."""
+    return isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].split("@")[0] == PLUGIN_NAME
 
 
 def _listed(root: Path) -> tuple[list[dict] | None, str]:
@@ -152,13 +150,7 @@ def _listed(root: Path) -> tuple[list[dict] | None, str]:
         return None, "its output isn't JSON"
     if not isinstance(plugins, list):
         return None, "its output isn't a list"
-    return [p for p in plugins if _ours(p, any_marketplace=True)], ""
-
-
-def _enabled_entries(root: Path, any_marketplace: bool = False) -> list[dict]:
-    """This plugin's enabled entries from `claude plugin list`, for any project; empty if that fails."""
-    entries, _ = _listed(root)
-    return [p for p in entries or [] if _ours(p, any_marketplace) and p.get("enabled")]
+    return [p for p in plugins if _ours(p)], ""
 
 
 def _resolved(path: str | Path | None) -> Path | None:
@@ -302,9 +294,11 @@ def upgrades(root: Path) -> list[Upgrade]:
 
 
 def _installed(root: Path, scope: str) -> dict | None:
-    """The enabled `seamspec@seamspec` that Claude Code updates at this scope from this folder."""
+    """The `seamspec@seamspec` that Claude Code updates at this scope from this folder, if it is on: for the
+    team, whatever this person's own settings say (Copilot, PR #131)."""
     folders = [root] + ([m] if scope == "local" and (m := _main_worktree(root)) is not None else [])
-    entries = [e for e in _enabled_entries(root) if e.get("scope") == scope]
+    entries = [e for e in _listed(root)[0] or [] if e["id"] == PLUGIN_ID and e.get("scope") == scope]
+    entries = [e for e in entries if (_for_team(e, root) if scope == "project" else e.get("enabled"))]
     return next((e for folder in folders for e in entries if _here(e, folder)), None)
 
 
@@ -344,27 +338,36 @@ def upgrade(root: Path, pending: list[Upgrade]) -> PluginResult:
 
 def _ignore_local_settings(root: Path) -> str | None:
     """`.claude/settings.local.json` holds this machine's checkout path: never commit it. Only when
-    the file exists, so a manual install, or an install that failed halfway, is covered too. From a linked
-    worktree, Claude Code writes it in the main one: that folder's `.gitignore` belongs to another branch, so
-    git's own exclude file, which every worktree shares and nobody commits, gets the line (`excluded`)."""
-    own, *mains = _settings_files(root, "local")
-    if mains and mains[0].exists() and _exclude_for_all_worktrees(mains[0].parents[1]):
-        return "excluded"
-    if not own.exists():
+    the file exists, so a manual install, or an install that failed halfway, is covered too."""
+    if not (root / SETTINGS_LOCAL).exists():
         return None
     return merge_gitignore(root, (SETTINGS_LOCAL,), "SeamSpec: Claude Code plugin enabled on this machine only")
 
 
-def _exclude_for_all_worktrees(main: Path) -> bool:
-    """Add the local settings file to `.git/info/exclude`, unless git ignores it in `main` already."""
-    ignored = subprocess.run(["git", "-C", str(main), "check-ignore", "-q", SETTINGS_LOCAL], capture_output=True)
+def ignore_main_settings(root: Path) -> str | None:
+    """The same for the main worktree's file, which Claude Code writes from a linked one (or from a project in
+    a subfolder): a line saying what was done, or None when git ignores it already. That folder's `.gitignore`
+    may belong to another branch, so git's own exclude file gets it: every worktree shares it and nobody
+    commits it. A `!` line in a `.gitignore` beats that file, so the result is checked."""
+    main = _main_worktree(root)
+    if main is None or main == _resolved(root) or not (main / SETTINGS_LOCAL).exists():
+        return None
+
+    def ignored() -> bool:
+        check = ["git", "-C", str(main), "check-ignore", "-q", "--no-index", SETTINGS_LOCAL]
+        return subprocess.run(check, capture_output=True).returncode != 1  # 1: not ignored; above: can't tell
+
+    if ignored():
+        return None
     path = main / EXCLUDE
     old = path.read_text(encoding="utf-8") if path.is_file() else ""
-    if ignored.returncode == 0 or SETTINGS_LOCAL in old.splitlines():
-        return False
-    path.parent.mkdir(exist_ok=True)
-    atomic_write(path, old + ("" if not old or old.endswith("\n") else "\n") + SETTINGS_LOCAL + "\n")
-    return True
+    if SETTINGS_LOCAL not in old.splitlines():
+        path.parent.mkdir(exist_ok=True)
+        atomic_write(path, old + ("" if not old or old.endswith("\n") else "\n") + SETTINGS_LOCAL + "\n")
+        if ignored():
+            return f"updated   {EXCLUDE} ({SETTINGS_LOCAL}, in the main worktree)"
+    return (f"by hand   {main / '.gitignore'}: add {SETTINGS_LOCAL} at the end. It holds settings for this machine "
+            "only, and a line starting with `!` there keeps git from ignoring it")  # fmt: skip
 
 
 def precheck(root: Path, scope: str = "local") -> PluginResult | None:
