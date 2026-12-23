@@ -32,7 +32,9 @@ if [ -n "$FAKE_CLAUDE_OLD" ] && [ "$*" != "plugin list --json" ]; then  # like C
   esac
 fi
 case "$*" in
-  "plugin list --json") cat "$FAKE_CLAUDE_LIST" 2>/dev/null || echo "[]" ;;
+  "plugin list --json")
+    if [ -n "$FAKE_CLAUDE_LIST_FAIL" ]; then echo "error: $FAKE_CLAUDE_LIST_FAIL" >&2; exit 1; fi
+    cat "$FAKE_CLAUDE_LIST" 2>/dev/null || echo "[]" ;;
   *"$FAKE_CLAUDE_FAIL"*) echo '{"outcome":"error","message":"boom"}'; exit 1 ;;
   "plugin update"*)
     if [ -f "$FAKE_CLAUDE_LIST.after" ]; then cp "$FAKE_CLAUDE_LIST.after" "$FAKE_CLAUDE_LIST"; fi
@@ -77,6 +79,14 @@ def project(tmp_path: Path) -> Path:
     root.mkdir()
     subprocess.run(["git", "init", "-q", str(root)], check=True)  # a project; init asks first outside git
     return root
+
+
+def worktree(project: Path, tmp_path: Path) -> Path:
+    """A linked git worktree of the project."""
+    git = ["git", "-C", str(project), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", str(tmp_path / "linked"), "-b", "feat"], check=True)
+    return tmp_path / "linked"
 
 
 @pytest.fixture
@@ -610,8 +620,43 @@ def test_real_claude_cli_moves_the_pin_and_updates_the_plugin(
     assert claude_plugin.upgrades(project) == []
     settings = json.loads((project / ".claude/settings.local.json").read_text())
     assert settings["extraKnownMarketplaces"]["seamspec"]["source"]["ref"] == "v1.0.1"
-    versions = [p["version"] for p in claude_plugin._enabled_entries(project)]
-    assert versions == ["1.0.1"]
+    entries, _ = claude_plugin._listed(project)
+    assert [(p["version"], p["enabled"]) for p in entries or []] == [("1.0.1", True)]
+
+
+@pytest.mark.skipif(shutil.which("claude") is None, reason="Claude Code CLI not installed")
+def test_real_claude_cli_shares_a_local_install_with_a_linked_worktree(
+    project: Path, tmp_path: Path, plugin_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    linked = worktree(project, tmp_path)
+    monkeypatch.setenv(claude_plugin.SOURCE_ENV, f"{plugin_server}#v1.0.0")
+    assert claude_plugin.install(project).status == "installed"
+    here = claude_plugin.precheck(linked)
+    assert here is not None and here.status == "unchanged" and "already enabled" in here.message
+    claude_plugin.ignore_main_settings(linked)
+    ignored = ["git", "-C", str(project), "check-ignore", "-q", ".claude/settings.local.json"]
+    assert subprocess.run(ignored).returncode == 0
+    monkeypatch.setenv(claude_plugin.SOURCE_ENV, f"{plugin_server}#v1.0.1")  # moved from the linked worktree
+    assert [u.version for u in claude_plugin.upgrades(linked)] == ["1.0.0"]
+    moved = claude_plugin.install(linked)
+    assert moved.status == "upgraded", moved.message
+    assert claude_plugin.upgrades(project) == [] and claude_plugin.upgrades(linked) == []
+    assert not (linked / ".claude").exists()
+
+
+@pytest.mark.skipif(shutil.which("claude") is None, reason="Claude Code CLI not installed")
+def test_real_claude_cli_turns_it_back_on_with_the_command_shown(project: Path, tmp_path: Path) -> None:
+    """On for the user, off here: `--scope user` fails with "already enabled at user scope"."""
+    run = lambda *a: subprocess.run(["claude", "plugin", *a], cwd=project, capture_output=True, text=True)  # noqa: E731
+    run("marketplace", "add", str(CHECKOUT), "--scope", "user")
+    run("install", "seamspec@seamspec", "--scope", "user")
+    run("disable", "seamspec@seamspec", "--scope", "local")
+    off = claude_plugin.precheck(project)
+    assert off is not None and "but turned off" in off.message
+    command = off.message.split("`")[1]
+    assert command == "claude plugin enable seamspec@seamspec --scope local"
+    assert run(*command.split()[2:]).returncode == 0
+    assert claude_plugin.enabled_here(project)
 
 
 # --- an older Claude Code without --json (found on the owner's work laptop, ADR-20261119-6b2e) ---------
@@ -743,3 +788,394 @@ def test_a_failed_upgrade_also_records_an_earlier_scope_it_cant_confirm(
     assert [item.scope for item in pending] == ["local", "project"]
     result = claude_plugin.upgrade(project, pending)
     assert result.status == "failed" and result.scopes == ("local", "project")
+
+
+# --- an install that's already there, wherever it came from (ADR-20261201-3f1a) ---------------------------
+# Found on one of the owner's projects: the plugin was on for seven other folders and the owner read the question as an
+# offer to install a second copy. Each case below: no second copy without an explicit yes.
+
+INSTALLS = [  # what `claude plugin list --json` shows (projectPath "HERE" is replaced with the project)
+    pytest.param({"id": "seamspec@seamspec", "scope": "user", "version": "0.1.2"}, id="user scope"),
+    pytest.param({"id": "seamspec@seamspec", "scope": "local", "projectPath": "HERE", "version": "0.1.2"}, id="local"),
+    pytest.param({"id": "seamspec@seamspec-dev", "scope": "user", "version": "0.1.0-dev"}, id="dev marketplace, user"),
+    pytest.param({"id": "seamspec@my-checkout", "scope": "local", "projectPath": "HERE"}, id="dev marketplace, local"),
+]
+
+
+def listing(tmp_path: Path, project: Path, *entries: dict) -> None:
+    rows = [{"enabled": True, **e} for e in entries]
+    for row in rows:
+        if row.get("projectPath") == "HERE":
+            row["projectPath"] = str(project)
+    (tmp_path / "list.json").write_text(json.dumps(rows))
+
+
+def installs(log: Path) -> list[str]:
+    return [c for c in calls(log) if c.startswith(("plugin install", "plugin marketplace add", "plugin update"))]
+
+
+@pytest.mark.parametrize("entry", INSTALLS)
+def test_an_install_that_applies_here_is_reported_and_not_asked_about(
+    fake_claude: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: dict
+) -> None:
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    monkeypatch.setattr(claude_plugin, "__version__", "0.1.2")  # nothing to update, whatever the next release
+    listing(tmp_path, project, entry)
+    out = init(project)  # no input: a question would read EOF and fail
+    line = next(ln for ln in out.splitlines() if ln.startswith("Claude Code plugin:"))
+    assert line.startswith(f"Claude Code plugin: unchanged ({entry['id']} is already enabled for this repository (")
+    assert f"{entry['scope']} scope" in line and line.endswith("nothing to do)")
+    assert "Install the SeamSpec plugin" not in out and installs(fake_claude) == []
+
+
+def test_an_install_turned_off_here_says_how_to_turn_it_on(
+    fake_claude: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    listing(tmp_path, project, {"id": "seamspec@seamspec", "scope": "user", "enabled": False, "version": "0.1.2"})
+    out = init(project)
+    assert "but turned off; `claude plugin enable seamspec@seamspec --scope user` turns it on" in out
+    assert "Install the SeamSpec plugin" not in out and installs(fake_claude) == []
+
+
+def test_installed_elsewhere_only_says_so_before_asking(
+    fake_claude: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    other = [{"id": "seamspec@seamspec", "scope": "local", "projectPath": str(tmp_path / f"p{i}")} for i in range(7)]
+    listing(tmp_path, project, *other)
+    out = init(project, input="n\n")
+    assert "installed on this machine for 7 other folders, but not for this one. Yes turns it on here too." in out
+    assert "(Skip it if you don't use Claude Code.) [Y/n]" in out
+    assert installs(fake_claude) == []
+
+
+def test_nothing_installed_anywhere_asks_as_before(
+    fake_claude: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    out = init(project, input="y\n")
+    assert "other folder" not in out and "[Y/n]" in out
+    assert "Claude Code plugin: installed" in out
+
+
+def test_when_claude_code_doesnt_answer_the_default_is_no(
+    fake_claude: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    monkeypatch.setenv("FAKE_CLAUDE_LIST_FAIL", "the plugin cache is locked")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(project / "no-config"))
+    out = init(project, input="\n")  # Enter
+    assert "couldn't tell whether the plugin is already on here" in out and "the plugin cache is locked" in out
+    assert "[y/N]" in out and "Claude Code plugin: not installed" in out
+    assert installs(fake_claude) == []
+
+
+def test_when_claude_code_doesnt_answer_its_settings_files_are_read(
+    fake_claude: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    monkeypatch.setenv("FAKE_CLAUDE_LIST_FAIL", "timeout")
+    config = tmp_path / "claude-config"
+    config.mkdir()
+    (config / "settings.json").write_text(json.dumps({"enabledPlugins": {"seamspec@seamspec-dev": True}}))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
+    out = init(project)
+    assert "Claude Code plugin: unchanged (seamspec is enabled in your user settings" in out
+    assert installs(fake_claude) == []
+
+
+def test_an_older_user_scope_install_gets_the_update_commands(
+    fake_claude: Path, project: Path, tmp_path: Path, released_build: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(claude_plugin, "__version__", "0.1.3")
+    monkeypatch.setattr(
+        claude_plugin, "release_source", lambda version=None: "https://github.com/seamspec/seamspec.git#v0.1.3"
+    )
+    listing(tmp_path, project, {"id": "seamspec@seamspec", "scope": "user", "version": "0.1.2"})
+    result = claude_plugin.install(project)
+    assert result.status == "unchanged" and "(user scope, v0.1.2); nothing to do" in result.message
+    assert "This SeamSpec is 0.1.3: update it with `claude plugin marketplace add" in result.message
+    assert "--scope user`; `claude plugin update seamspec@seamspec --scope user`" in result.message
+    assert installs(fake_claude) == []
+
+
+def test_the_plugin_flag_still_installs_when_its_only_elsewhere(
+    fake_claude: Path, project: Path, tmp_path: Path
+) -> None:
+    listing(tmp_path, project, {"id": "seamspec@seamspec", "scope": "local", "projectPath": str(tmp_path / "other")})
+    out = init(project, "--plugin")
+    assert "Claude Code plugin: installed" in out
+
+
+def test_doctor_says_when_it_couldnt_check_the_plugin(
+    fake_claude: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It showed `✓ claude plugin` while `claude plugin list` was failing."""
+
+    def warnings() -> list[str]:
+        return [f.message for f in doctor.run(project).findings if f.check == "claude plugin"]
+
+    init(project, "--no-plugin")
+    monkeypatch.setenv("FAKE_CLAUDE_LIST_FAIL", "the plugin cache is locked")
+    assert warnings() == []  # nothing turns the plugin on here
+    settings = project / ".claude" / "settings.local.json"
+    settings.parent.mkdir(exist_ok=True)
+    settings.write_text(json.dumps({"enabledPlugins": {"seamspec@seamspec": True}}))
+    assert len(warnings()) == 1
+    assert "couldn't check the Claude Code plugin" in warnings()[0] and "the plugin cache is locked" in warnings()[0]
+    monkeypatch.delenv("FAKE_CLAUDE_LIST_FAIL")
+    assert warnings() == []
+
+
+# --- Gemini's review of the question (R15): `enabled` is the result for this folder, not for the entry's scope -----
+
+
+def switches(folder: Path, name: str, **plugins: bool) -> None:
+    """A Claude Code settings file that turns `seamspec@<marketplace>` on or off."""
+    folder.mkdir(parents=True, exist_ok=True)
+    text = json.dumps({"enabledPlugins": {f"seamspec@{market}": on for market, on in plugins.items()}})
+    (folder / name).write_text(text)
+
+
+@pytest.fixture
+def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    return tmp_path / "claude-config"
+
+
+MINE = {"id": "seamspec@seamspec", "scope": "local", "projectPath": "HERE", "version": "9.9.9", "projectEnabled": False}
+ELSEWHERE = {**MINE, "projectPath": "/somewhere/else"}
+
+
+@pytest.mark.parametrize(
+    ("entry", "off_in", "scope"),
+    [
+        ({**MINE, "scope": "user"}, "settings.local.json", "local"),
+        ({**MINE, "scope": "user"}, "settings.json", "local"),  # the committed file is the team's
+        ({**MINE, "scope": "user"}, None, "user"),
+        ({**MINE, "scope": "project"}, "settings.local.json", "local"),
+    ],
+)
+def test_the_command_turns_it_on_where_it_was_turned_off(
+    fake_claude: Path, project: Path, tmp_path: Path, entry: dict, off_in: str | None, scope: str
+) -> None:
+    listing(tmp_path, project, {**entry, "enabled": False})
+    if off_in:
+        switches(project / ".claude", off_in, seamspec=False)
+    result = claude_plugin.precheck(project)
+    assert result is not None and f"`claude plugin enable seamspec@seamspec --scope {scope}`" in result.message
+
+
+def test_the_teams_setting_is_read_not_this_persons(
+    fake_claude: Path, project: Path, tmp_path: Path, released_build: str
+) -> None:
+    entry = {**MINE, "scope": "project"}
+    switches(project / ".claude", "settings.json", seamspec=False)  # off for the team, on for this person
+    listing(tmp_path, project, {**entry, "enabled": True})
+    assert not claude_plugin.enabled_here(project, "project") and claude_plugin.enabled_here(project)
+    result = claude_plugin.precheck(project, "project")
+    assert result is not None and "`claude plugin enable seamspec@seamspec --scope project`" in result.message
+    switches(project / ".claude", "settings.json", seamspec=True)  # and the other way round
+    listing(tmp_path, project, {**entry, "enabled": False, "projectEnabled": True})
+    assert claude_plugin.enabled_here(project, "project") and not claude_plugin.enabled_here(project)
+    result = claude_plugin.precheck(project, "project")
+    assert result is not None and "already enabled for everyone" in result.message
+
+
+def test_a_linked_worktree_uses_the_main_ones_install(fake_claude: Path, project: Path, tmp_path: Path, config) -> None:
+    linked = worktree(project, tmp_path)
+    switches(project / ".claude", "settings.local.json", seamspec=True)
+    listing(tmp_path, project, MINE)
+    result = claude_plugin.precheck(linked)
+    assert result is not None and "already enabled for this repository (local scope" in result.message
+    assert claude_plugin._settings_enabling(linked) == [".claude/settings.local.json"]
+    switches(project / ".claude", "settings.local.json", seamspec=False)
+    listing(tmp_path, project, {**MINE, "enabled": False})
+    result = claude_plugin.precheck(linked)
+    assert result is not None and "but turned off" in result.message
+
+
+def test_a_second_clone_whose_committed_settings_turn_it_on(fake_claude: Path, project: Path, tmp_path: Path) -> None:
+    listing(tmp_path, project, {**ELSEWHERE, "projectEnabled": True})
+    result = claude_plugin.precheck(project)
+    assert result is not None and "already enabled for this repository (project scope" in result.message
+
+
+def test_an_install_for_another_folder_still_asks(fake_claude: Path, project: Path, tmp_path: Path) -> None:
+    listing(tmp_path, project, {**ELSEWHERE, "enabled": False})
+    assert claude_plugin.precheck(project) is None
+    assert "for 1 other folder, but not for this one" in (claude_plugin.question_context(project)[0] or "")
+
+
+def test_a_narrower_settings_file_wins_when_claude_code_doesnt_answer(
+    fake_claude: Path, project: Path, config: Path, released_build: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_CLAUDE_LIST_FAIL", "timeout")
+    switches(config, "settings.json", seamspec=True)
+    assert claude_plugin.precheck(project) is not None and claude_plugin.unchecked(project)
+    assert claude_plugin.precheck(project, "project") is None  # on for this person, not for the team
+    switches(project / ".claude", "settings.local.json", seamspec=False)
+    assert claude_plugin.precheck(project) is None and claude_plugin.unchecked(project) is None
+    switches(project / ".claude", "settings.json", seamspec=True)
+    result = claude_plugin.precheck(project, "project")
+    assert result is not None and "enabled in .claude/settings.json (" in result.message
+
+
+def test_asking_for_the_team_says_its_already_on_for_you(
+    fake_claude: Path, project: Path, tmp_path: Path, released_build: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    listing(tmp_path, project, MINE, {**ELSEWHERE, "enabled": True})
+    out = init(project, "--plugin-scope", "project", input="n\n")
+    assert "already on here for you (local scope, v9.9.9). Yes turns it on for everyone" in out
+    assert "but not for this one" not in out and "[Y/n]" in out
+
+
+def test_a_second_marketplaces_copy_is_never_added_silently(
+    fake_claude: Path, project: Path, tmp_path: Path, released_build: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude Code runs both: it only treats the same id as one plugin."""
+    listing(tmp_path, project, {**MINE, "id": "seamspec@my-dev"})
+    warning = "`claude plugin disable seamspec@my-dev --scope local`"
+    assert warning in init(project, "--plugin", "--plugin-scope", "project")
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    log = len(calls(fake_claude))
+    out = init(project, "--plugin-scope", "project", input="\n")  # Enter
+    assert warning in out and "[y/N]" in out and "not installed" in out
+    assert not [c for c in calls(fake_claude)[log:] if "install" in c]
+
+
+@pytest.mark.parametrize("scope", ["local", "project"])
+def test_an_older_copy_with_no_pin_here_gets_the_update_commands(
+    fake_claude: Path, project: Path, tmp_path: Path, released_build: str, scope: str
+) -> None:
+    listing(tmp_path, project, {**MINE, "scope": scope, "version": "0.0.9"})
+    result = claude_plugin.install(project)
+    assert result.status == "unchanged"
+    assert f"`claude plugin update seamspec@seamspec --scope {scope}`" in result.message
+
+
+def test_odd_paths_of_other_projects_dont_matter(fake_claude: Path, project: Path, tmp_path: Path) -> None:
+    (tmp_path / "a").symlink_to(tmp_path / "b")
+    (tmp_path / "b").symlink_to(tmp_path / "a")
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    paths = [str(tmp_path / name) for name in ("real", "link")]
+    entries = [{**ELSEWHERE, "enabled": False, "projectPath": p} for p in [*paths, None]]
+    listing(tmp_path, project, *entries)
+    assert claude_plugin.survey(project, fresh=True).elsewhere == 1
+    listing(tmp_path, project, {**ELSEWHERE, "enabled": False, "projectPath": str(tmp_path / "a")})
+    assert claude_plugin.precheck(project) is None
+
+
+# --- Copilot's review of PR #131 ----------------------------------------------------------------------------
+
+
+def test_a_linked_worktrees_own_settings_count_until_the_main_ones_say_otherwise(
+    fake_claude: Path, project: Path, tmp_path: Path, config: Path
+) -> None:
+    linked = worktree(project, tmp_path)
+    switches(linked / ".claude", "settings.local.json", seamspec=True)
+    assert claude_plugin._settings_enabling(linked) == [".claude/settings.local.json"]
+    switches(project / ".claude", "settings.local.json")  # says nothing about the plugin
+    assert claude_plugin._settings_enabling(linked) == [".claude/settings.local.json"]
+    switches(project / ".claude", "settings.local.json", seamspec=False)
+    assert claude_plugin._settings_enabling(linked) == []
+
+
+@pytest.mark.skipif(shutil.which("claude") is None, reason="Claude Code CLI not installed")
+def test_real_claude_cli_merges_both_local_settings_in_a_linked_worktree(project: Path, tmp_path: Path) -> None:
+    linked = worktree(project, tmp_path)
+    for args in (["marketplace", "add", str(CHECKOUT)], ["install", "seamspec@seamspec"]):
+        subprocess.run(["claude", "plugin", *args, "--scope", "user"], cwd=project, capture_output=True)
+    subprocess.run(["claude", "plugin", "disable", "seamspec@seamspec", "--scope", "user"], cwd=project)
+    switches(linked / ".claude", "settings.local.json", seamspec=True)
+    assert claude_plugin.enabled_here(linked)
+    switches(project / ".claude", "settings.local.json", seamspec=False)
+    assert not claude_plugin.enabled_here(linked)
+
+
+def test_the_main_worktrees_local_settings_are_never_committed(
+    fake_claude: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))  # no ignore file of the person's own
+    linked = worktree(project, tmp_path)
+    switches(project / ".claude", "settings.local.json", seamspec=True)
+    listing(tmp_path, project, MINE)
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    assert "updated   .git/info/exclude (.claude/settings.local.json, in the main worktree)" in init(linked)
+    status = ["git", "-C", str(project), "status", "--short", "-uall"]
+    assert ".claude" not in subprocess.run(status, capture_output=True, text=True).stdout
+    assert ".git/info/exclude" not in init(linked)  # once is enough
+
+
+@pytest.mark.parametrize("why", ["list fails", "never enabled", "turned off"])
+def test_a_failed_install_is_remembered_until_the_plugin_is_settled(
+    fake_claude: Path, project: Path, tmp_path: Path, config: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    init(project, "--no-plugin")
+    claude_plugin.remember(project, claude_plugin.PluginResult("failed", "boom", scopes=("local",)), ("local",))
+    if why == "list fails":  # only the settings say it is on
+        monkeypatch.setenv("FAKE_CLAUDE_LIST_FAIL", "timeout")
+        switches(config, "settings.json", seamspec=True)
+    else:
+        listing(tmp_path, project, {**MINE, "enabled": False})
+    if why == "turned off":
+        switches(project / ".claude", "settings.local.json", seamspec=False)
+    assert "Claude Code plugin: unchanged" in init(project, "--plugin")
+    assert (project / claude_plugin.FAILURE_REL).exists() == (why != "turned off")
+
+
+def test_another_marketplaces_user_copy_is_turned_off_only_here(
+    fake_claude: Path, project: Path, tmp_path: Path, released_build: str
+) -> None:
+    listing(tmp_path, project, {**MINE, "id": "seamspec@my-dev", "scope": "user"})
+    out = init(project, "--plugin", "--plugin-scope", "project")
+    assert "`claude plugin disable seamspec@my-dev --scope local`" in out
+
+
+def test_a_main_gitignore_that_brings_the_file_back_is_reported(
+    fake_claude: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    linked = worktree(project, tmp_path)
+    switches(project / ".claude", "settings.local.json", seamspec=True)
+    (project / ".gitignore").write_text("!.claude/**\n")
+    for _ in range(2):  # and again on the next run, though the exclude line is there by then
+        note = claude_plugin.ignore_main_settings(linked) or ""
+        assert note.startswith("by hand") and str(project.resolve() / ".gitignore") in note
+    (project / ".gitignore").write_text("!.claude/**\n.claude/settings.local.json\n")
+    assert claude_plugin.ignore_main_settings(linked) is None
+
+
+def test_a_project_in_a_subfolder_protects_both_files(
+    fake_claude: Path, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr("seamspec.cli._interactive", lambda: True)
+    api = project / "services/api"
+    for folder in (project, api):
+        switches(folder / ".claude", "settings.local.json", seamspec=True)
+    listing(tmp_path, api, MINE)
+    out = init(api)
+    assert ".gitignore (.claude/settings.local.json)" in out and "updated   .git/info/exclude" in out
+    status = ["git", "-C", str(project), "status", "--short", "-uall"]
+    assert "settings.local.json" not in subprocess.run(status, capture_output=True, text=True).stdout
+
+
+@pytest.mark.skipif(shutil.which("claude") is None, reason="Claude Code CLI not installed")
+def test_real_claude_cli_moves_the_teams_pin_when_its_off_for_this_person(
+    project: Path, plugin_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(claude_plugin, "shareable", lambda source: True)
+    monkeypatch.setenv(claude_plugin.SOURCE_ENV, f"{plugin_server}#v1.0.0")
+    assert claude_plugin.install(project, "project").status == "installed"
+    off = ["claude", "plugin", "disable", "seamspec@seamspec", "--scope", "local"]
+    assert subprocess.run(off, cwd=project, capture_output=True).returncode == 0
+    monkeypatch.setenv(claude_plugin.SOURCE_ENV, f"{plugin_server}#v1.0.1")
+    assert [(u.scope, u.version) for u in claude_plugin.upgrades(project)] == [("project", "1.0.0")]
+    moved = claude_plugin.install(project, "project")
+    assert moved.status == "upgraded", moved.message
+    assert claude_plugin.upgrades(project) == []
+    assert not claude_plugin.enabled_here(project) and claude_plugin.enabled_here(project, "project")
