@@ -187,6 +187,7 @@ def stop(payload: dict[str, Any], store: Store, cfg: Config) -> dict[str, Any] |
         return None
 
     locked = [i for i in store.load_all("inv") if isinstance(i, Invariant) and i.status == InvStatus.LOCKED]
+    total = len(locked)
     selection = cfg.verify.run_on_stop
     if selection == "auto":
         selection = "all" if len(locked) < cfg.verify.stop_all_threshold else "scoped"
@@ -195,7 +196,7 @@ def stop(payload: dict[str, Any], store: Store, cfg: Config) -> dict[str, Any] |
         if changed is not None:
             locked = [i for i in locked if any(matches(i.scope.paths, f) for f in changed)]
     report = verifier.run(store.root, cfg, locked, deadline=deadline)
-    verifier.save_last(store.root, report)
+    verifier.save_last(store.root, report, total)
 
     if report.passed and not journal_problems:
         state.last_green_fingerprint = fingerprint

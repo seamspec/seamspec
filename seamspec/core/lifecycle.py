@@ -459,15 +459,54 @@ def approve(
         raise ApprovalError(f"{inv_id}: harness {inv.verification.harness_path} is missing")
     if final.exists():
         raise ApprovalError(f"{final_rel} already exists; remove it before approving {inv_id}")
-    _move(proposed, final)
     staged = inv.model_copy(update={"verification": inv.verification.model_copy(update={"harness_path": final_rel})})
+    with _undone_on_failure(store, inv, proposed, final):
+        _move(proposed, final)
+        report = verifier.run(store.root, cfg, [staged], fingerprints=prints)
+        if not report.passed:
+            raise ApprovalError(f"{inv_id}: its test is not passing, so it can't be approved.\n{_report_text(report)}")
+        locked = _lock(store, staged, final, prints, actor, via, client)
+    return ApprovalResult(locked, report)
 
-    report = verifier.run(store.root, cfg, [staged], fingerprints=prints)
-    if not report.passed:
-        _move(final, proposed)  # put it back; nothing was written
-        raise ApprovalError(f"{inv_id}: its test is not passing, so it can't be approved.\n{_report_text(report)}")
 
-    verifier.confirm_fingerprints(store.root, prints)
+@contextlib.contextmanager
+def _undone_on_failure(store: Store, inv: Invariant, proposed: Path, final: Path) -> Iterator[None]:
+    """A failed or interrupted approval leaves everything as it was, so it can simply be run again: the
+    test waits in `proposed/`, and the record, its decision and the confirmed runner config are unchanged.
+    Ctrl-C while the test runs counts too (BaseException); it used to strand the test in the harness folder.
+    A file that can't be written is an ApprovalError, so a review goes on with the next item."""
+    kept = [store.path_for(inv.id), store.root / verifier.FINGERPRINTS_REL]
+    if inv.adr_id and (decision := adr.path_for(store, inv.adr_id)):
+        kept.append(decision)
+    before = {path: path.read_bytes() if path.is_file() else None for path in kept}
+    try:
+        yield
+    except BaseException as exc:
+        try:
+            for path, data in before.items():
+                with contextlib.suppress(OSError):  # one that can't be restored must not stop the others
+                    if data is None:
+                        path.unlink(missing_ok=True)
+                    elif not path.is_file() or path.read_bytes() != data:
+                        atomic_write(path, data)
+        finally:
+            if final.exists() and not proposed.exists():
+                _move(final, proposed)
+        if isinstance(exc, (OSError, UnicodeError, adr.AdrError)):
+            raise ApprovalError(f"{inv.id} was not approved: {exc}") from exc
+        raise
+
+
+def _lock(
+    store: Store,
+    staged: Invariant,
+    final: Path,
+    prints: dict[str, str],
+    actor: str | None,
+    via: Via,
+    client: str | None,
+) -> Invariant:
+    """Write what an approval records: the runner config, the record, its decision, then the journal."""
     who = actor or approver_identity(store)
     locked = staged.model_copy(
         update={
@@ -476,17 +515,18 @@ def approve(
             "approved_by": who,
             "decided_via": via,
             "verification": staged.verification.model_copy(
-                update={"harness_sha256": sha256_file(final), "assertion_sha256": sha256_text(inv.assertion)}
+                update={"harness_sha256": sha256_file(final), "assertion_sha256": sha256_text(staged.assertion)}
             ),
         }
     )
     locked = Invariant.model_validate(locked.model_dump())
+    verifier.confirm_fingerprints(store.root, prints)
     store.save(locked)
-    journal.append(store, inv.id, "PROPOSED", "LOCKED", who, via, client)
     if locked.adr_id:
         with contextlib.suppress(KeyError):
             adr.set_status(store, locked.adr_id, "ACCEPTED")
-    return ApprovalResult(locked, report)
+    journal.append(store, staged.id, "PROPOSED", "LOCKED", who, via, client)
+    return locked
 
 
 def reject(

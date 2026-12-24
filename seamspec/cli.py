@@ -319,7 +319,7 @@ def init(
         typer.echo("trust_level), so this clone isn't trusted yet: run `seamspec trust` to review them.")
     elif not report.trusted:
         typer.echo("This clone isn't trusted yet: run `seamspec trust` to review its runner commands.")
-    if not (root / ".git").exists():
+    if not _in_git(root):
         typer.echo("  note: not a git repository; SeamSpec's checks compare against git HEAD.")
     if warning := lifecycle.identity_warning(lifecycle.approver_identity(Store(root))):
         typer.echo(f"  note: {warning}")
@@ -554,6 +554,21 @@ def _status_data(store: Store, cfg: Any) -> dict[str, Any]:
     }
 
 
+def _last_verify_text(last: Any) -> str:
+    """The last run's result and how many rules it covered: `passed` alone also described a run that
+    matched no rule, or only some of them."""
+    if not isinstance(last, dict):
+        return "never"
+    checked, locked = last.get("checked"), last.get("locked")
+    if not isinstance(checked, int) or not isinstance(locked, int):  # written by an older SeamSpec
+        return "passed" if last.get("passed") else "FAILED"
+    if last.get("passed") and not checked:
+        return f"nothing to check (0 of {locked} rules)" if locked else "no locked rules yet"
+    failed = last.get("failing_ids") or last.get("config_failures")
+    word = "passed" if last.get("passed") else ("FAILED" if failed or not last.get("incomplete") else "ran out of time")
+    return f"{word} ({checked} of {locked} rules)"
+
+
 @app.command()
 def status(as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output.")] = False) -> None:
     """Counts by status, pending reviews and the last verify result."""
@@ -575,8 +590,7 @@ def status(as_json: Annotated[bool, typer.Option("--json", help="Machine-readabl
         + (f"  (critical {data['critical']})" if data["critical"] else "")
     )
     typer.echo(f"  dead ends   active {de['ACTIVE']}  retired {de['RETIRED']}")
-    lv = data["last_verify"]
-    typer.echo(f"  last verify {'never' if lv is None else ('passed' if lv.get('passed') else 'FAILED')}")
+    typer.echo(f"  last verify {_last_verify_text(data['last_verify'])}")
     caught = data["catches"]
     if caught["stop"] or caught["commit"]:
         typer.echo(
@@ -1142,6 +1156,7 @@ def verify(
             report.passed = not report.config_failures and all(r.passed for r in report.results)
         else:
             locked = [i for i in store.load_all("inv") if isinstance(i, Invariant) and i.status == InvStatus.LOCKED]
+            total = len(locked)
             if changed:
                 files = tree.changed_files(root)
                 if files is not None:
@@ -1152,7 +1167,7 @@ def verify(
                 report = _verify_staged(root, cfg, locked)
             else:
                 report = verifier.run(root, cfg, locked)
-                verifier.save_last(root, report)
+                verifier.save_last(root, report, total)
     except (RecordError, KeyError, lifecycle.LifecycleError) as exc:
         raise _fail(str(exc)) from None
 

@@ -178,6 +178,8 @@ def show_config_changes(store: Store, cfg: Config) -> dict[str, str]:
     """Print changed runner config files in full. Returns the fingerprints of exactly the bytes
     that were read for display, so a confirmation can be bound to what the human saw."""
     confirmed = verifier.read_fingerprints(store.root)
+    if problem := verifier.fingerprints_problem(store.root):
+        typer.echo(f"  {problem}.")
     shown: dict[str, str] = {}
     for runner in cfg.runners.values():
         for rel in runner.config_files:
@@ -188,7 +190,7 @@ def show_config_changes(store: Store, cfg: Config) -> dict[str, str]:
             data = path.read_bytes()
             shown[rel] = sha256_bytes(data)
             if shown[rel] != confirmed.get(rel):
-                typer.echo(f"  {rel}: changed since it was last confirmed")
+                typer.echo(f"  {rel}: " + ("to confirm again" if problem else "changed since it was last confirmed"))
                 for line in data.decode("utf-8", errors="replace").splitlines():
                     typer.echo(f"    | {line}")
     return shown

@@ -299,9 +299,40 @@ def test_deadline_already_reached_runs_nothing(py_repo: Path) -> None:
 def test_save_last(py_repo: Path) -> None:
     inv = write_locked(py_repo, load_config(py_repo), "inv_00000001", FAIL)
     report = run(py_repo, [inv])
-    verifier.save_last(py_repo, report)
+    verifier.save_last(py_repo, report, 4)
     data = json.loads((py_repo / ".seamspec/.local/last_verify.json").read_text())
     assert data["passed"] is False and data["failing_ids"] == ["inv_00000001"] and data["at"].endswith("Z")
+    assert (data["checked"], data["locked"]) == (1, 4)
+
+
+HANG = "import time\n\n\ndef test_hangs():\n    time.sleep(30)\n"
+
+
+def test_checked_leaves_out_rules_that_may_not_have_run(py_repo: Path) -> None:
+    """`status` said "FAILED (3 of 3 rules)" when a timeout or a broken setup stopped them (Gemini, R16-F02)."""
+    cfg = load_config(py_repo)
+    invs = [write_locked(py_repo, cfg, f"inv_0000000{n}", code) for n, code in enumerate((HANG, PASS, PASS), 1)]
+    cfg.verify.timeout_seconds = 3
+    report = verifier.run(py_repo, cfg, invs)
+    assert report.results[0].timed_out and not report.incomplete and report.checked == 0
+    assert verifier.run(py_repo, cfg, invs[1:]).checked == 2
+    mixed = [invs[1], write_locked(py_repo, cfg, "inv_00000004", FAIL)]
+    assert verifier.run(py_repo, cfg, mixed).checked == 2  # a failing check is a result
+
+    (py_repo / ".seamspec/pytest.ini").unlink()  # pytest stops before any test, and writes no report
+    report = verifier.run(py_repo, cfg, invs[1:])
+    assert not report.passed and report.checked == 0 and report.results[0].no_report
+
+
+@pytest.mark.parametrize("bad", ['<<<<<<< HEAD\n{"a": "b"}\n=======\n', "[]", b"\xff\xfe{}", ""])
+def test_unreadable_fingerprints_fail_with_a_reason_and_no_crash(py_repo: Path, bad: str | bytes) -> None:
+    """Merge conflict markers in the file used to end `verify` and `doctor` in a traceback."""
+    inv = write_locked(py_repo, load_config(py_repo), "inv_00000001", PASS)
+    path = py_repo / ".seamspec/fingerprints.json"
+    path.write_bytes(bad if isinstance(bad, bytes) else bad.encode())
+    report = run(py_repo, [inv])
+    assert not report.passed  # nothing readable is confirmed, so nothing passes
+    assert len(report.config_failures) == 1 and "can't be read" in report.config_failures[0]
 
 
 # --- pure helpers --------------------------------------------------------------------------------

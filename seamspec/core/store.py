@@ -42,12 +42,13 @@ def _current_umask() -> int:
     return mask
 
 
-def atomic_write(path: Path, text: str, newline: str | None = None) -> None:
+def atomic_write(path: Path, text: str | bytes, newline: str | None = None) -> None:
     """Write via temp file + fsync + os.replace so readers never see partial files.
 
     mkstemp creates owner-only (0600) files, so the final mode is set explicitly: an existing
     file keeps its mode, a new one gets the usual 0666 minus the umask (typically 0644).
-    `newline` is what each "\\n" in `text` is written as (default: the platform's, as `open()` does)."""
+    `newline` is what each "\\n" in `text` is written as (default: the platform's, as `open()` does).
+    Bytes are written as they are."""
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         mode = path.stat().st_mode & 0o7777
@@ -55,7 +56,8 @@ def atomic_write(path: Path, text: str, newline: str | None = None) -> None:
         mode = 0o666 & ~_current_umask()
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
+        raw = isinstance(text, bytes)
+        with os.fdopen(fd, "wb") if raw else os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
             f.write(text)
             f.flush()
             if hasattr(os, "fchmod"):  # POSIX; Windows has no Unix modes

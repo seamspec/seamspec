@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -138,7 +139,7 @@ def test_install_writes_rules_tools_hooks_and_commands_then_changes_nothing(tmp_
     assert {c.status for c in changes} == {"created"}
     mcp_rel, keys, server = installer.mcp_entry(host, tmp_path)
     assert json.loads((tmp_path / mcp_rel).read_text())[keys[0]][keys[1]] == server
-    hooks_rel, _ = installer.hook_entries(host)
+    hooks_rel, _ = installer.hook_entries(host, tmp_path)
     hooks_text = (tmp_path / hooks_rel).read_text()
     assert f"seamspec hook {host} session-start" in hooks_text and f"seamspec hook {host} stop" in hooks_text
     assert (tmp_path / commands.HOST_FILES[host].format(name="lock")).is_file()
@@ -533,3 +534,27 @@ def test_a_folder_in_place_of_a_generated_file_is_not_a_crash(git_repo: Path) ->
     git(git_repo, "add", "-A")
     assert installer.drift_notes(git_repo, staged=True) == []
     assert installer.drift_notes(git_repo) == []
+
+
+def test_cursor_loop_limit_follows_the_project_setting(repo: Path) -> None:
+    """It was always 3, so Cursor stopped sending the agent back before a higher `max_stop_retries`."""
+    config, hooks = repo / ".seamspec/config.toml", repo / ".cursor/hooks.json"
+
+    def limit(retries: int) -> object:
+        text = re.sub(r"(?m)^max_stop_retries = \d+", f"max_stop_retries = {retries}", config.read_text())
+        config.write_text(text)
+        installer.install_hooks(repo, "cursor")
+        return json.loads(hooks.read_text())["hooks"]["stop"][0]["loop_limit"]
+
+    assert limit(5) == 5
+    assert limit(8) == 8  # a rerun raises an older, lower limit
+    assert limit(2) == 8  # a higher one does no harm: SeamSpec's own count stops at 2
+    data = json.loads(hooks.read_text())
+    data["hooks"]["stop"][0]["loop_limit"] = None  # set by hand: no limit
+    hooks.write_text(json.dumps(data))
+    assert limit(9) is None
+    data["hooks"]["stop"][0]["loop_limit"] = 0  # SeamSpec never writes 0, so this is on purpose too
+    hooks.write_text(json.dumps(data))
+    assert limit(4) == 0
+    hooks.unlink()
+    assert limit(0) == 1  # never written as 0

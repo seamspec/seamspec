@@ -117,3 +117,4 @@ Same as SeamSpec's own ADRs (SPEC §10.3), so these can move into `.seamspec/adr
 | [ADR-20261208-5b2e](ADR-20261208-5b2e-review-shows-a-card-not-the-whole-test.md) | seamspec review shows a card and the test's checks, not the whole test | ACCEPTED |
 | [ADR-20261208-8c3d](ADR-20261208-8c3d-one-commit-check-per-repository.md) | init never replaces or removes the commit check another folder relies on | ACCEPTED |
 | [ADR-20261208-e4a1](ADR-20261208-e4a1-review-shows-the-lines-that-reach-outside.md) | A test that reaches outside shows those lines on its card, not the whole test | ACCEPTED |
+| [ADR-20261223-119f](ADR-20261223-119f-small-fixes-say-what-was-checked.md) | An interrupted approval is undone, and messages say what was really checked | ACCEPTED |

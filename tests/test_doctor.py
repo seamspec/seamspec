@@ -198,3 +198,47 @@ def test_a_mode_change_is_shown_to_reviewers(locked_repo: tuple[Path, str]) -> N
     scaffold.init(root, mode="advisory", claude_md=False)
     summary = doctor.run(root, ci=True, base_ref="base").summary or ""
     assert "**Mode changed: enforced → advisory**" in summary
+
+
+def test_unreadable_fingerprints_are_reported_and_review_repairs_them(
+    locked_repo: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A merge conflict in the file ended `doctor` in a traceback instead of naming the file."""
+    root, _ = locked_repo
+    path = root / ".seamspec/fingerprints.json"
+    good = path.read_text()
+    path.write_text("<<<<<<< HEAD\n" + good)
+    report = doctor.run(root, ci=True, base_ref="HEAD")
+    assert [e for e in errors(report, "runner config") if "can't be read" in e]
+    assert "Can't be compared: the file can't be read here." in (report.summary or "")
+
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE", "1")
+    out = CliRunner().invoke(app, ["review"], input="y\n")
+    assert "can't be read" in out.output and "confirmed." in out.output, out.output
+    assert json.loads(path.read_text()) == json.loads(good)
+
+
+def test_the_summary_says_where_fingerprints_cannot_be_read(locked_repo: tuple[Path, str]) -> None:
+    root, _ = locked_repo
+    path = root / ".seamspec/fingerprints.json"
+    good = path.read_text()
+    path.write_text("")  # an empty file on the base is unreadable too, not "nothing confirmed"
+    git(root, "commit", "-qam", "broken", "--no-verify")
+    both = doctor.run(root, ci=True, base_ref="HEAD").summary or ""
+    assert "the file can't be read here and on HEAD." in both
+    path.write_text(good)
+    assert "the file can't be read on HEAD." in (doctor.run(root, ci=True, base_ref="HEAD").summary or "")
+
+
+def test_approve_repairs_unreadable_fingerprints_after_a_yes(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(git_repo)
+    monkeypatch.setenv("SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE", "1")
+    path = git_repo / ".seamspec/fingerprints.json"
+    good = path.read_text()
+    path.write_text("<<<<<<< HEAD\n" + good)
+    inv_id = propose(git_repo)["id"]
+    out = CliRunner().invoke(app, ["approve", inv_id], input="n\n")
+    assert out.exit_code != 0 and "can't be read" in out.output and path.read_text().startswith("<<<<")
+    out = CliRunner().invoke(app, ["approve", inv_id], input="y\ny\n")
+    assert out.exit_code == 0 and json.loads(path.read_text()) == json.loads(good), out.output

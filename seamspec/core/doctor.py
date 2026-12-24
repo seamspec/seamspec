@@ -24,7 +24,14 @@ from . import journal, runners
 from .config import ConfigError, load_config
 from .schemas import validation_errors
 from .scope import matches
-from .verifier import FINGERPRINTS_REL, check_fingerprints, check_integrity
+from .verifier import (
+    FINGERPRINTS_REL,
+    check_fingerprints,
+    check_integrity,
+    fingerprints_problem,
+    parse_fingerprints,
+    read_fingerprints,
+)
 
 LEDGER = {"invariants": "invariant", "dead_ends": "dead_end"}
 FROZEN = journal.FROZEN  # fields of a LOCKED record that only a supersede may change (§16.5)
@@ -344,11 +351,20 @@ def retirement_summary(root: Path, base_ref: str, base: dict, now: dict, mode: s
             changes.append(f"| `{rec_id}` | {title} | {before} → {after} |")
     lines += ["**Status changes**", ""]
     lines += ["| Record | What | Change |", "|---|---|---|", *changes] if changes else ["None."]
-    old_prints = json.loads(_file_at(root, base_ref, FINGERPRINTS_REL.as_posix()) or "{}")
-    new_prints = json.loads(_read(root / FINGERPRINTS_REL) or "{}")
-    changed_cfg = sorted(k for k in set(old_prints) | set(new_prints) if old_prints.get(k) != new_prints.get(k))
     lines += ["", "**Runner config changes** (`.seamspec/fingerprints.json`)", ""]
-    lines += [f"- `{k}`" for k in changed_cfg] or ["None."]
+    unreadable = ["here"] if fingerprints_problem(root) else []
+    old_prints: dict[str, str] = {}
+    try:
+        at_base = _file_at(root, base_ref, FINGERPRINTS_REL.as_posix())
+        old_prints = {} if at_base is None else parse_fingerprints(at_base)
+    except ValueError:
+        unreadable.append(f"on {base_ref}")
+    if unreadable:
+        lines += [f"Can't be compared: the file can't be read {' and '.join(unreadable)}."]
+    else:
+        new_prints = read_fingerprints(root)
+        changed_cfg = sorted(k for k in set(old_prints) | set(new_prints) if old_prints.get(k) != new_prints.get(k))
+        lines += [f"- `{k}`" for k in changed_cfg] or ["None."]
     return "\n".join(lines) + "\n"
 
 
