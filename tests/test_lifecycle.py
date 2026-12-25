@@ -512,6 +512,18 @@ def test_a_replacement_approved_meanwhile_does_not_leave_the_old_test_behind(
     assert verifier.run(py_repo, cfg, [inv]).passed
 
 
+def test_a_test_edited_while_it_runs_is_not_locked(py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runner had loaded the old code; the new code was hashed and locked without ever running (Copilot, #132)."""
+    out = propose(py_repo)
+    final = py_repo / f".seamspec/tests/test_{out['id']}.py"
+    while_the_test_runs(monkeypatch, lambda: final.write_text(FAIL))
+    with pytest.raises(lifecycle.ApprovalError, match="edited while it was running"):
+        lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+    inv = Store(py_repo).get(out["id"])
+    assert isinstance(inv, Invariant) and inv.status == InvStatus.PROPOSED
+    assert not final.exists() and (py_repo / out["harness_path"]).read_text() == FAIL  # waits for a new review
+
+
 def test_a_replacement_cannot_reopen_a_rule_approved_meanwhile(
     py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

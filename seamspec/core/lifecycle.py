@@ -460,21 +460,22 @@ def approve(
     final_rel = runner.harness_path(inv.id)
     final = store.root / final_rel
     staged = inv.model_copy(update={"verification": inv.verification.model_copy(update={"harness_path": final_rel})})
-    with _harness_moved(store, inv, proposed, final):
+    with _harness_moved(store, inv, proposed, final) as harness_sha:
         report = verifier.run(store.root, cfg, [staged], fingerprints=prints)
         if not report.passed:
             raise ApprovalError(f"{inv_id}: its test is not passing, so it can't be approved.\n{_report_text(report)}")
-        locked = _lock(store, cfg, inv, staged, final, prints, actor, via, client)
+        locked = _lock(store, cfg, inv, staged, final, harness_sha, prints, actor, via, client)
     with contextlib.suppress(OSError):  # tidy the empty per-id folder; kept until now for the way back
         proposed.parent.rmdir()
     return ApprovalResult(locked, report)
 
 
 @contextlib.contextmanager
-def _harness_moved(store: Store, inv: Invariant, proposed: Path, final: Path) -> Iterator[None]:
-    """The test runs where it will live once locked. If the approval fails or is interrupted (Ctrl-C too,
-    hence BaseException), it goes back to `proposed/`, so approving can simply be run again.
-    A file that can't be read or written is an ApprovalError, so a review goes on with the next item."""
+def _harness_moved(store: Store, inv: Invariant, proposed: Path, final: Path) -> Iterator[str]:
+    """The test runs where it will live once locked; yields its hash from before it runs. If the approval
+    fails or is interrupted (Ctrl-C too, hence BaseException), it goes back to `proposed/`, so approving can
+    simply be run again. A file that can't be read or written is an ApprovalError, so a review goes on with
+    the next item."""
     moving = False
     try:
         with store.lock:  # two approvals of one rule: the second must not take the first one's test back
@@ -486,7 +487,8 @@ def _harness_moved(store: Store, inv: Invariant, proposed: Path, final: Path) ->
             final.parent.mkdir(parents=True, exist_ok=True)
             moving = True
             os.replace(proposed, final)  # not _move: the folder stays, so going back needs no disk space
-        yield
+            harness_sha = sha256_file(final)
+        yield harness_sha
     except BaseException as exc:
         if moving:
             try:
@@ -538,6 +540,7 @@ def _lock(
     inv: Invariant,
     staged: Invariant,
     final: Path,
+    harness_sha: str,
     prints: dict[str, str],
     actor: str | None,
     via: Via,
@@ -552,6 +555,8 @@ def _lock(
         replaced = (store.root / inv.verification.harness_path).exists()
         if replaced or not store.path_for(inv.id).is_file() or store.get(inv.id) != inv:
             raise ApprovalError(f"{inv.id} was changed while its test was running; review it again.")
+        if sha256_file(final) != harness_sha:  # else the hash below would lock code that never ran
+            raise ApprovalError(f"{inv.id}: its test file was edited while it was running; review it again.")
         if verifier.current_fingerprints(store.root, cfg) != prints:
             raise ApprovalError(f"runner config changed while {inv.id}'s test was running; review it again.")
         locked = staged.model_copy(
@@ -561,7 +566,7 @@ def _lock(
                 "approved_by": who,
                 "decided_via": via,
                 "verification": staged.verification.model_copy(
-                    update={"harness_sha256": sha256_file(final), "assertion_sha256": sha256_text(staged.assertion)}
+                    update={"harness_sha256": harness_sha, "assertion_sha256": sha256_text(staged.assertion)}
                 ),
             }
         )
