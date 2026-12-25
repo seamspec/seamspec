@@ -454,6 +454,15 @@ def test_a_rule_rejected_while_its_test_runs_is_not_approved(
     assert [e["to"] for e in journal.entries(Store(py_repo))] == ["REJECTED"]
 
 
+def add_second_runner(root: Path) -> None:
+    cfg_file = root / ".seamspec/config.toml"
+    toml = cfg_file.read_text()
+    section = toml[toml.index("[runners.pytest]") :].split("\n\n")[0]
+    cfg_file.write_text(
+        toml + "\n" + section.replace("runners.pytest", "runners.other").replace("test_{id}", "test_o_{id}")
+    )
+
+
 NEW_CODE = PASS.replace("<= 30", "<= 40")
 
 
@@ -467,12 +476,7 @@ def test_a_proposal_replaced_while_its_old_test_runs(
     py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch, change: dict, code: str
 ) -> None:
     """The old test stayed in the harness folder, and blocked the next approval (Copilot, #132)."""
-    cfg_file = py_repo / ".seamspec/config.toml"
-    toml = cfg_file.read_text()
-    section = toml[toml.index("[runners.pytest]") :].split("\n\n")[0]
-    cfg_file.write_text(
-        toml + "\n" + section.replace("runners.pytest", "runners.other").replace("test_{id}", "test_o_{id}")
-    )
+    add_second_runner(py_repo)
     inv_id = propose(py_repo, code=code)["id"]
     new: dict = {}
     while_the_test_runs(monkeypatch, lambda: new.update(propose(py_repo, NEW_CODE, replace_id=inv_id, **change)))
@@ -485,6 +489,27 @@ def test_a_proposal_replaced_while_its_old_test_runs(
     if "runner" not in change:
         lifecycle.approve(Store(py_repo), load_config(py_repo), inv_id)
         assert (py_repo / f".seamspec/tests/test_{inv_id}.py").read_text() == NEW_CODE
+
+
+def test_a_replacement_approved_meanwhile_does_not_leave_the_old_test_behind(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rule is locked, but with the replacement's test, not this one (Copilot, #132)."""
+    add_second_runner(py_repo)
+    inv_id, cfg = propose(py_repo)["id"], load_config(py_repo)
+
+    def replace_and_approve() -> None:
+        propose(py_repo, NEW_CODE, replace_id=inv_id, runner="other")
+        lifecycle.approve(Store(py_repo), cfg, inv_id)
+
+    while_the_test_runs(monkeypatch, replace_and_approve)
+    with pytest.raises(lifecycle.ApprovalError, match="was changed while"):
+        lifecycle.approve(Store(py_repo), cfg, inv_id)
+    inv = Store(py_repo).get(inv_id)
+    assert isinstance(inv, Invariant) and inv.status == InvStatus.LOCKED and inv.verification.runner == "other"
+    assert [p.name for p in (py_repo / ".seamspec/tests").glob("test_*.py")] == [f"test_o_{inv_id}.py"]
+    assert not (py_repo / f".seamspec/proposed/{inv_id}").exists()
+    assert verifier.run(py_repo, cfg, [inv]).passed
 
 
 def test_a_replacement_cannot_reopen_a_rule_approved_meanwhile(

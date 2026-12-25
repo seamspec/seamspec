@@ -509,12 +509,14 @@ def _harness_moved(store: Store, inv: Invariant, proposed: Path, final: Path) ->
 
 
 def _take_back(store: Store, inv: Invariant, proposed: Path, final: Path) -> None:
-    """Undo the move, unless the rule was locked after all. If the proposal was replaced while its test ran
-    (perhaps for another runner, so under another name), this older version goes, as in any replacement."""
+    """Undo the move, unless the rule was locked with this very test after all. If the proposal was replaced
+    while its test ran (perhaps for another runner, so under another name, and perhaps approved already), this
+    older version goes, as in any replacement."""
     now = _record(store, inv.id)
-    if not final.exists() or (now and now.status == InvStatus.LOCKED):
+    where = now.verification.harness_path if now else inv.verification.harness_path
+    if not final.exists() or where == final.relative_to(store.root).as_posix():
         return
-    if proposed.exists() or (now and now.verification.harness_path != inv.verification.harness_path):
+    if proposed.exists() or where != inv.verification.harness_path:
         final.unlink()
         return
     proposed.parent.mkdir(parents=True, exist_ok=True)
