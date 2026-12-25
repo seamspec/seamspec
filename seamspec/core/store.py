@@ -82,7 +82,9 @@ class Store:
         self.base = root / ".seamspec"
         self.local = self.base / ".local"
         self.local.mkdir(parents=True, exist_ok=True)
-        self._lock = FileLock(str(self.local / "store.lock"), timeout=10)
+        # Every writer of the ledger, the journal, a decision's status or the fingerprints holds it, so an
+        # approval can undo its own writes without touching anyone else's (§19.8). Re-entrant per Store.
+        self.lock = FileLock(str(self.local / "store.lock"), timeout=10)
 
     def _folder(self, prefix: str) -> Path:
         return self.base / KINDS[prefix][0]
@@ -100,7 +102,7 @@ class Store:
     def create(self, record: Record) -> Path:
         """Save a new record; refuses to overwrite an existing id."""
         path = self.path_for(record.id)
-        with self._lock:
+        with self.lock:
             if path.exists():
                 raise DuplicateRecord(record.id)
             atomic_write(path, record.model_dump_json(indent=2) + "\n")
@@ -109,7 +111,7 @@ class Store:
     def save(self, record: Record) -> Path:
         """Create or replace a record."""
         path = self.path_for(record.id)
-        with self._lock:
+        with self.lock:
             atomic_write(path, record.model_dump_json(indent=2) + "\n")
         return path
 

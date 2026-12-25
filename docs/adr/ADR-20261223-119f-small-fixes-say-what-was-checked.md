@@ -3,7 +3,7 @@ id: ADR-20261223-119f
 title: An interrupted approval is undone, and messages say what was really checked
 status: ACCEPTED
 date: 2026-12-23
-scopes: ["seamspec/core/lifecycle.py", "seamspec/core/verifier.py", "seamspec/core/doctor.py", "seamspec/installers/hosts.py", "seamspec/cli.py"]
+scopes: ["seamspec/core/lifecycle.py", "seamspec/core/journal.py", "seamspec/core/store.py", "seamspec/core/verifier.py", "seamspec/core/doctor.py", "seamspec/installers/hosts.py", "seamspec/cli.py"]
 invariants: []
 supersedes: null
 superseded_by: null
@@ -23,7 +23,11 @@ A peer review of the code on `main` (2026-12-02) and the 0.1.3 rehearsal found f
 
 ## Decision
 
-1. **A failed or interrupted approval is undone, whatever the reason.** The test goes back to `proposed/`, and the record, its linked decision and the fingerprints are restored, so approving again works. This covers a failing test, Ctrl-C, and an error while writing (a full disk). It can't cover a killed process or a closed terminal window.
+1. **A failed or interrupted approval is undone, whatever the reason.** The test goes back to `proposed/`, and nothing else has changed, so approving again works. This covers a failing test, Ctrl-C, and a file that can't be read or written (a full disk). It can't cover a killed process, a closed terminal window, or a second Ctrl-C during the undo itself.
+   - While the test runs, which can take minutes, only the test file has moved. The fingerprints, the decision, the journal and the record are written afterwards, in one short step that holds the ledger's file lock. Every other writer of those files takes the same lock, so the undo can't touch another reviewer's work.
+   - The record is written last, because it is what locks the rule: before it, everything is undone, the journal entry included; after it, the rule is approved.
+   - If the record or the runner config changed while the test ran, the approval is refused.
+   - What can't be put back is named, with the move to make by hand.
 2. **Interrupting SeamSpec stops the running test** and everything it started.
 3. **Unreadable fingerprints confirm nothing.** Verification fails, as before, with one line that names the file, the reason and what to do. `seamspec review` shows the runner config again and writes a good file once a person confirms it. The CI summary says the change can't be compared.
 4. **`last_verify.json` records `checked` and `locked`**, and `status` shows them: `passed (3 of 15 rules)`, `nothing to check (0 of 15 rules)`, `ran out of time (2 of 15 rules)`. `checked` leaves out rules whose runner timed out, couldn't start, or failed without its report: SeamSpec can't say which of them ran. A file from an older version is shown as before.
@@ -32,6 +36,8 @@ A peer review of the code on `main` (2026-12-02) and the 0.1.3 rehearsal found f
 
 Alternatives:
 - Treating unreadable fingerprints as a missing file, without a message. Rejected: every runner config file would be reported as changed, which sends the reader to the wrong file.
+- Copying the files before the test runs and restoring them on failure (the first version of this change). Rejected in review: it could overwrite what another review confirmed in the meantime, and it left the journal out.
+- Holding the lock while the test runs. Rejected: every other SeamSpec command that writes would wait, or give up after 10 seconds.
 - Rewriting `loop_limit` to the setting every time. Rejected: `init` keeps values people tuned by hand, and a higher limit changes nothing.
 
 ## Enforced Invariants

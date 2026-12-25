@@ -14,6 +14,7 @@ JSON printed to stdout; the exit code is always 0, so a crash in SeamSpec can't 
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -434,7 +435,8 @@ def config_change(payload: dict[str, Any], store: Store, cfg: Config) -> dict[st
     new = [p for p in problems if p not in _hook_baseline(store)]
     if not new:
         return None
-    journal.note(store, "config_change_blocked", source=payload.get("source"), file=changed, problems=new)
+    with contextlib.suppress(OSError):  # the change is blocked even when that can't be recorded
+        journal.note(store, "config_change_blocked", source=payload.get("source"), file=changed, problems=new)
     return {"decision": "block", "reason": "SeamSpec: this change adds a hook that could answer its approval "
             "dialogs: " + "; ".join(new)}  # fmt: skip
 

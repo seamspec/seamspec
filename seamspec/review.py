@@ -362,10 +362,13 @@ def _review_config(store: Store, cfg: Config) -> bool:
     typer.echo("\n== Runner config changes (these control how every locked test runs)")
     shown = show_config_changes(store, cfg)
     if typer.confirm("Confirm these runner config changes?", default=False):
-        if verifier.current_fingerprints(store.root, cfg) != shown:
+        with store.lock:
+            unchanged = verifier.current_fingerprints(store.root, cfg) == shown
+            if unchanged:
+                verifier.confirm_fingerprints(store, shown)
+        if not unchanged:
             typer.echo("  the files changed again while you were reviewing them: not confirmed. Run review again.")
             return False
-        verifier.confirm_fingerprints(store.root, shown)
         typer.echo("  confirmed.")
         return True
     typer.echo("  not confirmed: approvals are blocked, and every locked rule fails verification until you do.")

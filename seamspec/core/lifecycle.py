@@ -13,8 +13,9 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -26,7 +27,7 @@ from .config import Config
 from .hashing import sha256_file, sha256_text
 from .models import DeadEnd, Invariant, InvStatus, Origin, Scope, Verification, Via, utcnow
 from .redact import redact
-from .store import Store, atomic_write
+from .store import RecordError, Store, atomic_write
 
 PROPOSED_DIR = Path(".seamspec") / "proposed"
 RETIRED_DIR = Path(".seamspec") / "retired"
@@ -455,50 +456,66 @@ def approve(
     proposed = store.root / inv.verification.harness_path
     final_rel = runner.harness_path(inv.id)
     final = store.root / final_rel
-    if not proposed.is_file():
-        raise ApprovalError(f"{inv_id}: harness {inv.verification.harness_path} is missing")
-    if final.exists():
-        raise ApprovalError(f"{final_rel} already exists; remove it before approving {inv_id}")
     staged = inv.model_copy(update={"verification": inv.verification.model_copy(update={"harness_path": final_rel})})
-    with _undone_on_failure(store, inv, proposed, final):
-        _move(proposed, final)
+    with _harness_moved(store, inv, proposed, final):
         report = verifier.run(store.root, cfg, [staged], fingerprints=prints)
         if not report.passed:
             raise ApprovalError(f"{inv_id}: its test is not passing, so it can't be approved.\n{_report_text(report)}")
-        locked = _lock(store, staged, final, prints, actor, via, client)
+        locked = _lock(store, cfg, inv, staged, final, prints, actor, via, client)
+    with contextlib.suppress(OSError):  # tidy the empty per-id folder; kept until now for the way back
+        proposed.parent.rmdir()
     return ApprovalResult(locked, report)
 
 
 @contextlib.contextmanager
-def _undone_on_failure(store: Store, inv: Invariant, proposed: Path, final: Path) -> Iterator[None]:
-    """A failed or interrupted approval leaves everything as it was, so it can simply be run again: the
-    test waits in `proposed/`, and the record, its decision and the confirmed runner config are unchanged.
-    Ctrl-C while the test runs counts too (BaseException); it used to strand the test in the harness folder.
-    A file that can't be written is an ApprovalError, so a review goes on with the next item."""
-    kept = [store.path_for(inv.id), store.root / verifier.FINGERPRINTS_REL]
-    if inv.adr_id and (decision := adr.path_for(store, inv.adr_id)):
-        kept.append(decision)
-    before = {path: path.read_bytes() if path.is_file() else None for path in kept}
+def _harness_moved(store: Store, inv: Invariant, proposed: Path, final: Path) -> Iterator[None]:
+    """The test runs where it will live once locked. If the approval fails or is interrupted (Ctrl-C too,
+    hence BaseException), it goes back to `proposed/`, so approving can simply be run again.
+    A file that can't be read or written is an ApprovalError, so a review goes on with the next item."""
+    moving = False
     try:
+        with store.lock:  # two approvals of one rule: the second must not take the first one's test back
+            if final.exists():
+                rel = final.relative_to(store.root).as_posix()
+                raise ApprovalError(f"{rel} already exists; remove it before approving {inv.id}")
+            if not proposed.is_file():
+                raise ApprovalError(f"{inv.id}: harness {inv.verification.harness_path} is missing")
+            final.parent.mkdir(parents=True, exist_ok=True)
+            moving = True
+            os.replace(proposed, final)  # not _move: the folder stays, so going back needs no disk space
         yield
     except BaseException as exc:
-        try:
-            for path, data in before.items():
-                with contextlib.suppress(OSError):  # one that can't be restored must not stop the others
-                    if data is None:
-                        path.unlink(missing_ok=True)
-                    elif not path.is_file() or path.read_bytes() != data:
-                        atomic_write(path, data)
-        finally:
-            if final.exists() and not proposed.exists():
-                _move(final, proposed)
-        if isinstance(exc, (OSError, UnicodeError, adr.AdrError)):
-            raise ApprovalError(f"{inv.id} was not approved: {exc}") from exc
+        if moving and final.exists() and not proposed.exists() and not _is_locked(store, inv.id):
+            try:
+                proposed.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(final, proposed)
+            except OSError as err:
+                exc.add_note(
+                    f"Its test could not be moved back ({err}). Before approving again, move "
+                    f"{final.relative_to(store.root).as_posix()} to {inv.verification.harness_path}."
+                )
+        notes = "".join(f"\n{note}" for note in getattr(exc, "__notes__", []))
+        if isinstance(exc, (OSError, UnicodeError, adr.AdrError, RecordError)):
+            raise ApprovalError(f"{inv.id} was not approved: {exc}{notes}") from exc
+        if notes and isinstance(exc, LifecycleError):
+            raise ApprovalError(f"{exc}{notes}") from exc
+        if notes and isinstance(exc, KeyboardInterrupt):  # stays an interrupt, whose notes nobody would see
+            print(f"{inv.id} was not approved.{notes}", file=sys.stderr)
         raise
+
+
+def _is_locked(store: Store, inv_id: str) -> bool:
+    try:
+        record = store.get(inv_id)
+    except (KeyError, RecordError):
+        return False
+    return isinstance(record, Invariant) and record.status == InvStatus.LOCKED
 
 
 def _lock(
     store: Store,
+    cfg: Config,
+    inv: Invariant,
     staged: Invariant,
     final: Path,
     prints: dict[str, str],
@@ -506,27 +523,71 @@ def _lock(
     via: Via,
     client: str | None,
 ) -> Invariant:
-    """Write what an approval records: the runner config, the record, its decision, then the journal."""
+    """Write what an approval records, all or nothing. Every writer of these files holds `store.lock`, so what
+    is undone here is only ever this approval's own. The record goes last: writing it is what locks the rule."""
     who = actor or approver_identity(store)
-    locked = staged.model_copy(
-        update={
-            "status": InvStatus.LOCKED,
-            "approved_at": utcnow(),
-            "approved_by": who,
-            "decided_via": via,
-            "verification": staged.verification.model_copy(
-                update={"harness_sha256": sha256_file(final), "assertion_sha256": sha256_text(staged.assertion)}
-            ),
-        }
-    )
-    locked = Invariant.model_validate(locked.model_dump())
-    verifier.confirm_fingerprints(store.root, prints)
-    store.save(locked)
-    if locked.adr_id:
-        with contextlib.suppress(KeyError):
-            adr.set_status(store, locked.adr_id, "ACCEPTED")
-    journal.append(store, staged.id, "PROPOSED", "LOCKED", who, via, client)
+    with store.lock:
+        # The test may have run for minutes: someone else can have decided or confirmed something since.
+        if not store.path_for(inv.id).is_file() or store.get(inv.id) != inv:
+            raise ApprovalError(f"{inv.id} was changed while its test was running; review it again.")
+        if verifier.current_fingerprints(store.root, cfg) != prints:
+            raise ApprovalError(f"runner config changed while {inv.id}'s test was running; review it again.")
+        locked = staged.model_copy(
+            update={
+                "status": InvStatus.LOCKED,
+                "approved_at": utcnow(),
+                "approved_by": who,
+                "decided_via": via,
+                "verification": staged.verification.model_copy(
+                    update={"harness_sha256": sha256_file(final), "assertion_sha256": sha256_text(staged.assertion)}
+                ),
+            }
+        )
+        locked = Invariant.model_validate(locked.model_dump())
+        kept = [store.root / verifier.FINGERPRINTS_REL]
+        if inv.adr_id and (decision := adr.path_for(store, inv.adr_id)):
+            kept.append(decision)
+        before = {path: _bytes(path) for path in kept}
+        journal_size = journal.size(store)
+        try:
+            verifier.confirm_fingerprints(store, prints)
+            if locked.adr_id:
+                with contextlib.suppress(KeyError):
+                    adr.set_status(store, locked.adr_id, "ACCEPTED")
+            journal.append(store, staged.id, "PROPOSED", "LOCKED", who, via, client)
+            store.save(locked)
+        except BaseException as exc:
+            if not _is_locked(store, inv.id):  # interrupted right after the last write: it is approved
+                _put_back(store, before, journal_size, exc)
+            raise
     return locked
+
+
+def _bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _put_back(store: Store, before: dict[Path, bytes | None], journal_size: int, exc: BaseException) -> None:
+    """Undo `_lock`'s writes. One that can't be undone doesn't stop the others; `exc` says which."""
+
+    def restore(path: Path, data: bytes | None) -> None:
+        if data is None:
+            path.unlink(missing_ok=True)
+        elif _bytes(path) != data:
+            atomic_write(path, data)
+
+    steps: list[tuple[Path, Callable[[], None]]] = [
+        (store.local / journal.JOURNAL, partial(journal.cut_back, store, journal_size)),
+        *((path, partial(restore, path, data)) for path, data in before.items()),
+    ]
+    for path, undo in steps:
+        try:
+            undo()
+        except OSError as err:
+            exc.add_note(f"{path.relative_to(store.root).as_posix()} could not be put back as it was ({err}).")
 
 
 def reject(

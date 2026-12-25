@@ -176,12 +176,13 @@ def create(
 
 
 def set_status(store: Store, adr_id: str, status: AdrStatus, superseded_by: str | None = None) -> Adr:
-    adr = get(store, adr_id)
-    adr.status = status
-    if superseded_by is not None:
-        adr.superseded_by = superseded_by
-    assert adr.path is not None
-    atomic_write(adr.path, _render(adr))
+    with store.lock:
+        adr = get(store, adr_id)
+        adr.status = status
+        if superseded_by is not None:
+            adr.superseded_by = superseded_by
+        assert adr.path is not None
+        atomic_write(adr.path, _render(adr))
     return adr
 
 

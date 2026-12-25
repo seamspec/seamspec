@@ -26,7 +26,7 @@ from . import reports
 from .config import Config, RunnerCfg
 from .hashing import sha256_file, sha256_text
 from .models import Invariant, InvStatus, utcnow
-from .store import atomic_write
+from .store import Store, atomic_write
 
 FINGERPRINTS_REL = Path(".seamspec") / "fingerprints.json"
 LAST_VERIFY_REL = Path(".seamspec") / ".local" / "last_verify.json"
@@ -157,9 +157,10 @@ def current_fingerprints(root: Path, cfg: Config) -> dict[str, str]:
     }
 
 
-def confirm_fingerprints(root: Path, prints: dict[str, str]) -> None:
+def confirm_fingerprints(store: Store, prints: dict[str, str]) -> None:
     """Record runner config a human has just confirmed (`init`, approval, review)."""
-    atomic_write(root / FINGERPRINTS_REL, json.dumps(prints, indent=2, sort_keys=True) + "\n")
+    with store.lock:
+        atomic_write(store.root / FINGERPRINTS_REL, json.dumps(prints, indent=2, sort_keys=True) + "\n")
 
 
 def check_fingerprints(root: Path, cfg: Config, confirmed: dict[str, str] | None = None) -> list[str]:

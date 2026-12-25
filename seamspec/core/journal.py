@@ -8,7 +8,9 @@ too), but it turns a silent retirement into a visible warning.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import subprocess
 from collections import defaultdict, deque
 from pathlib import Path
@@ -30,16 +32,43 @@ def append(
     line["via"] = via
     if client:
         line["client"] = client
-    with open(store.local / JOURNAL, "a", encoding="utf-8") as f:
-        f.write(json.dumps(line) + "\n")
+    _write(store, line)
 
 
 def note(store: Store, event: str, **fields: object) -> None:
     """An event that isn't a status change (e.g. a refused chat review). `entries()` skips these lines."""
     line = {"event": event, **{k: v for k, v in fields.items() if v is not None}}
     line["at"] = utcnow().isoformat().replace("+00:00", "Z")
-    with open(store.local / JOURNAL, "a", encoding="utf-8") as f:
-        f.write(json.dumps(line) + "\n")
+    _write(store, line)
+
+
+def _write(store: Store, line: dict) -> None:
+    """Append one whole line, or nothing: half a line would swallow the entry written after it."""
+    path = store.local / JOURNAL
+    with store.lock:
+        before = size(store)
+        try:
+            with open(path, "ab+") as f:
+                if before:  # a process killed while writing may have left half a line
+                    f.seek(-1, os.SEEK_END)
+                    if f.read(1) != b"\n":
+                        f.write(b"\n")
+                f.write(json.dumps(line).encode("utf-8") + b"\n")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                cut_back(store, before)
+            raise
+
+
+def size(store: Store) -> int:
+    path = store.local / JOURNAL
+    return path.stat().st_size if path.is_file() else 0
+
+
+def cut_back(store: Store, to: int) -> None:
+    """Drop what was written after `size()` returned `to`. Only while holding `store.lock` since then."""
+    if size(store) > to:
+        os.truncate(store.local / JOURNAL, to)
 
 
 def entries(store: Store) -> list[dict]:
