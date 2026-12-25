@@ -454,6 +454,71 @@ def test_a_rule_rejected_while_its_test_runs_is_not_approved(
     assert [e["to"] for e in journal.entries(Store(py_repo))] == ["REJECTED"]
 
 
+NEW_CODE = PASS.replace("<= 30", "<= 40")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"assertion": "Retry delay never exceeds 40 seconds."}, {}, {"runner": "other"}],
+    ids=["new wording", "only new test code", "another runner"],
+)
+@pytest.mark.parametrize("code", [PASS, FAIL], ids=["old test passes", "old test fails"])
+def test_a_proposal_replaced_while_its_old_test_runs(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch, change: dict, code: str
+) -> None:
+    """The old test stayed in the harness folder, and blocked the next approval (Copilot, #132)."""
+    cfg_file = py_repo / ".seamspec/config.toml"
+    toml = cfg_file.read_text()
+    section = toml[toml.index("[runners.pytest]") :].split("\n\n")[0]
+    cfg_file.write_text(
+        toml + "\n" + section.replace("runners.pytest", "runners.other").replace("test_{id}", "test_o_{id}")
+    )
+    inv_id = propose(py_repo, code=code)["id"]
+    new: dict = {}
+    while_the_test_runs(monkeypatch, lambda: new.update(propose(py_repo, NEW_CODE, replace_id=inv_id, **change)))
+    with pytest.raises(lifecycle.ApprovalError, match="not passing" if code == FAIL else "was changed while"):
+        lifecycle.approve(Store(py_repo), load_config(py_repo), inv_id)
+    assert not (py_repo / f".seamspec/tests/test_{inv_id}.py").exists()
+    assert [p.name for p in (py_repo / f".seamspec/proposed/{inv_id}").iterdir()] == [Path(new["harness_path"]).name]
+    assert (py_repo / new["harness_path"]).read_text() == NEW_CODE
+    assert journal.entries(Store(py_repo)) == []
+    if "runner" not in change:
+        lifecycle.approve(Store(py_repo), load_config(py_repo), inv_id)
+        assert (py_repo / f".seamspec/tests/test_{inv_id}.py").read_text() == NEW_CODE
+
+
+def test_a_replacement_cannot_reopen_a_rule_approved_meanwhile(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inv_id, real = propose(py_repo)["id"], lifecycle.proposed_path
+
+    def path(*a: object) -> str:  # called after the replacement has read the record, before it writes
+        monkeypatch.setattr(lifecycle, "proposed_path", real)
+        lifecycle.approve(Store(py_repo), load_config(py_repo), inv_id)
+        return real(*a)
+
+    monkeypatch.setattr(lifecycle, "proposed_path", path)
+    with pytest.raises(lifecycle.LifecycleError, match="changed in the meantime"):
+        propose(py_repo, NEW_CODE, replace_id=inv_id)
+    inv = Store(py_repo).get(inv_id)
+    assert isinstance(inv, Invariant) and inv.status == InvStatus.LOCKED
+    assert not (py_repo / f".seamspec/proposed/{inv_id}").exists()
+
+
+def test_a_record_that_becomes_unreadable_while_its_test_runs(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = propose(py_repo)
+    record = Store(py_repo).path_for(out["id"])
+    good = record.read_bytes()
+    while_the_test_runs(monkeypatch, lambda: record.write_bytes(b"\xff\xfe" + good))
+    with pytest.raises(lifecycle.ApprovalError, match=f"was not approved: .*{out['id']}.json"):
+        lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+    assert (py_repo / out["harness_path"]).is_file()
+    record.write_bytes(good)
+    lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+
+
 def test_an_approval_is_written_under_the_ledger_lock(
     py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

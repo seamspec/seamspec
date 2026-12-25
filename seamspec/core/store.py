@@ -118,7 +118,7 @@ class Store:
     def _load(self, path: Path, model: type[BaseModel]) -> Record:
         try:
             return model.model_validate_json(path.read_text(encoding="utf-8"))  # type: ignore[return-value]
-        except (OSError, ValidationError) as exc:
+        except (OSError, UnicodeError, ValidationError) as exc:
             raise RecordError(f"{path.relative_to(self.root).as_posix()}: {exc}") from exc
 
     def load_all(self, prefix: str) -> list[Record]:

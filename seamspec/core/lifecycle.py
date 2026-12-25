@@ -250,23 +250,26 @@ def propose_invariant(
     except ValidationError as exc:
         raise LifecycleError(f"invalid proposal: {exc}") from exc
 
-    if existing and existing.verification.harness_path != harness_rel:
-        (store.root / existing.verification.harness_path).unlink(missing_ok=True)
-    atomic_write(store.root / harness_rel, harness_code if harness_code.endswith("\n") else harness_code + "\n")
+    with store.lock:  # an approval of the version being replaced may be running, or have just finished
+        if existing and store.get(existing.id) != existing:
+            raise LifecycleError(f"{existing.id} was changed in the meantime; read it again before replacing it")
+        if existing and existing.verification.harness_path != harness_rel:
+            (store.root / existing.verification.harness_path).unlink(missing_ok=True)
+        atomic_write(store.root / harness_rel, harness_code if harness_code.endswith("\n") else harness_code + "\n")
 
-    if adr_draft is not None and inv.adr_id is None:
-        record = adr.create(
-            store,
-            title=title,
-            context=_prose(cfg, adr_draft["context"]),
-            decision=_prose(cfg, adr_draft["decision"]),
-            consequences=[_prose(cfg, c) for c in adr_draft.get("consequences", [])],
-            scopes=scope_paths,
-            invariants=[(inv_id, assertion)],
-        )
-        inv.adr_id = record.id
+        if adr_draft is not None and inv.adr_id is None:
+            record = adr.create(
+                store,
+                title=title,
+                context=_prose(cfg, adr_draft["context"]),
+                decision=_prose(cfg, adr_draft["decision"]),
+                consequences=[_prose(cfg, c) for c in adr_draft.get("consequences", [])],
+                scopes=scope_paths,
+                invariants=[(inv_id, assertion)],
+            )
+            inv.adr_id = record.id
 
-    (store.save if existing else store.create)(inv)
+        (store.save if existing else store.create)(inv)
     if origin_type == "braindump":
         _from_braindump(store, cfg, origin_ref, "invariant", inv_id, origin_text)
     return {
@@ -485,14 +488,15 @@ def _harness_moved(store: Store, inv: Invariant, proposed: Path, final: Path) ->
             os.replace(proposed, final)  # not _move: the folder stays, so going back needs no disk space
         yield
     except BaseException as exc:
-        if moving and final.exists() and not proposed.exists() and not _is_locked(store, inv.id):
+        if moving:
             try:
-                proposed.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(final, proposed)
+                with store.lock:
+                    _take_back(store, inv, proposed, final)
             except OSError as err:
                 exc.add_note(
                     f"Its test could not be moved back ({err}). Before approving again, move "
-                    f"{final.relative_to(store.root).as_posix()} to {inv.verification.harness_path}."
+                    f"{final.relative_to(store.root).as_posix()} to {inv.verification.harness_path}, or delete it "
+                    "if a newer version is there."
                 )
         notes = "".join(f"\n{note}" for note in getattr(exc, "__notes__", []))
         if isinstance(exc, (OSError, UnicodeError, adr.AdrError, RecordError)):
@@ -504,12 +508,26 @@ def _harness_moved(store: Store, inv: Invariant, proposed: Path, final: Path) ->
         raise
 
 
-def _is_locked(store: Store, inv_id: str) -> bool:
+def _take_back(store: Store, inv: Invariant, proposed: Path, final: Path) -> None:
+    """Undo the move, unless the rule was locked after all. If the proposal was replaced while its test ran
+    (perhaps for another runner, so under another name), this older version goes, as in any replacement."""
+    now = _record(store, inv.id)
+    if not final.exists() or (now and now.status == InvStatus.LOCKED):
+        return
+    if proposed.exists() or (now and now.verification.harness_path != inv.verification.harness_path):
+        final.unlink()
+        return
+    proposed.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(final, proposed)
+
+
+def _record(store: Store, inv_id: str) -> Invariant | None:
+    """The rule as it is on disk now; None if it is gone or can't be read."""
     try:
         record = store.get(inv_id)
     except (KeyError, RecordError):
-        return False
-    return isinstance(record, Invariant) and record.status == InvStatus.LOCKED
+        return None
+    return record if isinstance(record, Invariant) else None
 
 
 def _lock(
@@ -528,7 +546,9 @@ def _lock(
     who = actor or approver_identity(store)
     with store.lock:
         # The test may have run for minutes: someone else can have decided or confirmed something since.
-        if not store.path_for(inv.id).is_file() or store.get(inv.id) != inv:
+        # A replacement with only new test code leaves the record as it was, but its test is in `proposed/`.
+        replaced = (store.root / inv.verification.harness_path).exists()
+        if replaced or not store.path_for(inv.id).is_file() or store.get(inv.id) != inv:
             raise ApprovalError(f"{inv.id} was changed while its test was running; review it again.")
         if verifier.current_fingerprints(store.root, cfg) != prints:
             raise ApprovalError(f"runner config changed while {inv.id}'s test was running; review it again.")
@@ -557,7 +577,8 @@ def _lock(
             journal.append(store, staged.id, "PROPOSED", "LOCKED", who, via, client)
             store.save(locked)
         except BaseException as exc:
-            if not _is_locked(store, inv.id):  # interrupted right after the last write: it is approved
+            now = _record(store, inv.id)
+            if not (now and now.status == InvStatus.LOCKED):  # else interrupted after the last write: approved
                 _put_back(store, before, journal_size, exc)
             raise
     return locked
