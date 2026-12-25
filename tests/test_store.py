@@ -57,9 +57,10 @@ def test_missing_record(store: Store) -> None:
         store.get("inv_00000000")
 
 
-def test_bad_record_names_the_file(store: Store) -> None:
+@pytest.mark.parametrize("data", [b'{"id": "inv_deadbeef"}', b"\xff\xfe{}"], ids=["incomplete", "not utf-8"])
+def test_bad_record_names_the_file(store: Store, data: bytes) -> None:
     (store.base / "invariants").mkdir(exist_ok=True)
-    (store.base / "invariants/inv_deadbeef.json").write_text('{"id": "inv_deadbeef"}')
+    (store.base / "invariants/inv_deadbeef.json").write_bytes(data)
     with pytest.raises(RecordError, match="invariants/inv_deadbeef.json"):
         store.load_all("inv")
 

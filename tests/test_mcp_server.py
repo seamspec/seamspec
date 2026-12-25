@@ -18,6 +18,7 @@ from seamspec.core.models import InvStatus
 from seamspec.core.store import Store
 from seamspec.mcp_server import mcp
 
+from .conftest import git
 from .test_lifecycle import PASS, propose
 
 TOOLS = ["get_constraints", "propose_invariant", "log_dead_end", "propose_decision", "braindump_pending",
@@ -117,6 +118,11 @@ def test_verify_runs_locked_only_where_permitted(project: Path) -> None:
     assert call("verify", {})["checked"] == []  # proposals never run
     lifecycle.approve(Store(project), load_config(project), inv_id)
     assert call("verify", {})["passed"] is True
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "base")
+    assert call("verify", {"scope": "changed"})["checked"] == []  # nothing changed: 0 of the 1 locked rules
+    last = json.loads((project / ".seamspec/.local/last_verify.json").read_text())
+    assert (last["checked"], last["locked"]) == (0, 1)
     (project / "src/queue.py").write_text("def backoff_delay(n):\n    return 99\n")
     out = call("verify", {"scope": "changed"})
     assert out["passed"] is False and out["failing_ids"] == [inv_id] and "99" in out["failures"][0]["output"]

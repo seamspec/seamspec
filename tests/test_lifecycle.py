@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 
+import filelock
 import pytest
 
 from seamspec.core import adr, journal, lifecycle, requests, verifier
@@ -273,3 +280,403 @@ def test_harness_in_place_copies_and_cleans_up(py_repo: Path) -> None:
         assert final.is_file() and staged.verification.harness_path == f".seamspec/tests/test_{out['id']}.py"
         assert verifier.run(py_repo, cfg, [staged]).passed
     assert not final.exists() and (py_repo / out["harness_path"]).is_file()
+
+
+# --- a failed or interrupted approval leaves everything as it was ------------------------------------
+
+SLOW = """import os, pathlib, time
+
+def test_slow():
+    pathlib.Path("started").write_text(str(os.getpid()))
+    time.sleep(60)
+"""
+
+
+def ledger_state(root: Path) -> dict[str, bytes]:
+    skip = (".local", "__pycache__")
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in (root / ".seamspec").rglob("*")
+        if p.is_file() and not any(part in skip for part in p.parts)
+    }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="sends SIGINT")
+def test_ctrl_c_while_approving_puts_the_test_back_and_stops_it(py_repo: Path) -> None:
+    """Ctrl-C used to leave the test in the harness folder, where the next approve said "already exists", and
+    left it running: the runner has its own session, so the terminal's Ctrl-C never reached it."""
+    inv_id = propose(py_repo, code=SLOW)["id"]
+    before = ledger_state(py_repo)
+    code = (
+        "import signal, sys; from pathlib import Path; from seamspec.core import lifecycle;"
+        "signal.signal(signal.SIGINT, signal.default_int_handler);"  # a background shell job starts with it ignored
+        "from seamspec.core.config import load_config; from seamspec.core.store import Store;"
+        "r = Path(sys.argv[1]); lifecycle.approve(Store(r), load_config(r), sys.argv[2])"
+    )
+    env = {**os.environ, "SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE": "1"}
+    proc = subprocess.Popen([sys.executable, "-c", code, str(py_repo), inv_id], env=env, stderr=subprocess.PIPE)
+    started = py_repo / "started"
+    try:
+        deadline = time.monotonic() + 30
+        while not (started.is_file() and started.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        test_pid = int(started.read_text())
+        proc.send_signal(signal.SIGINT)
+        _, err = proc.communicate(timeout=20)
+    finally:
+        proc.kill()
+    assert proc.returncode != 0 and b"KeyboardInterrupt" in err
+    assert ledger_state(py_repo) == before
+    for _ in range(100):  # killed; the system may take a moment to clear it away
+        try:
+            os.kill(test_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(test_pid, signal.SIGKILL)
+        pytest.fail("the rule's test was still running")
+
+
+@pytest.mark.parametrize("broken", ["save", "decision", "journal"])
+def test_an_approval_that_cannot_be_written_changes_nothing(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    ini = py_repo / ".seamspec/pytest.ini"
+    ini.write_text(ini.read_text() + "# reviewed tweak\n")  # so approving also rewrites the fingerprints
+    out = propose(py_repo, adr_draft={"context": "c", "decision": "d", "consequences": []})
+    inv_id = out["id"]
+    before = ledger_state(py_repo)
+
+    def full(*_a: object, **_k: object) -> None:
+        raise OSError("No space left on device")
+
+    with monkeypatch.context() as m:
+        target = {"save": (Store, "save"), "decision": (adr, "set_status"), "journal": (journal, "append")}
+        m.setattr(*target[broken], full)
+        with pytest.raises(lifecycle.ApprovalError, match="was not approved: No space"):
+            lifecycle.approve(Store(py_repo), load_config(py_repo), inv_id, confirm_config=shown(py_repo))
+    assert ledger_state(py_repo) == before
+    assert journal.entries(Store(py_repo)) == []
+    result = lifecycle.approve(Store(py_repo), load_config(py_repo), inv_id, confirm_config=shown(py_repo))
+    assert result.invariant.status == InvStatus.LOCKED  # and running it again works
+    assert adr.get(Store(py_repo), out["adr_id"]).status == "ACCEPTED"
+
+
+def test_a_decision_that_cannot_be_read_stops_the_approval(py_repo: Path, human: None) -> None:
+    """It locked the rule and left the decision proposed, which no command could repair (Gemini, R16-F01)."""
+    out = propose(py_repo, adr_draft={"context": "c", "decision": "d", "consequences": []})
+    store = Store(py_repo)
+    path = adr.path_for(store, out["adr_id"])
+    assert path is not None
+    good = path.read_text()
+    path.write_text("<<<<<<< HEAD\n" + good)
+    before = ledger_state(py_repo)
+    with pytest.raises(lifecycle.ApprovalError, match="was not approved"):
+        lifecycle.approve(store, load_config(py_repo), out["id"])
+    assert ledger_state(py_repo) == before
+    path.write_text(good)
+    lifecycle.approve(store, load_config(py_repo), out["id"])
+    assert adr.get(store, out["adr_id"]).status == "ACCEPTED"
+
+
+def test_a_file_that_cannot_be_restored_is_named_and_does_not_stop_the_rest(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ini = py_repo / ".seamspec/pytest.ini"
+    ini.write_text(ini.read_text() + "# reviewed tweak\n")
+    out = propose(py_repo, adr_draft={"context": "c", "decision": "d", "consequences": []})
+    before = ledger_state(py_repo)
+    prints = py_repo / verifier.FINGERPRINTS_REL
+    real = lifecycle.atomic_write
+
+    def write(path: Path, data: str | bytes, *a: object, **k: object) -> None:
+        if path == prints:
+            raise OSError("still full")
+        real(path, data, *a, **k)
+
+    def fail(*_a: object, **_k: object) -> None:
+        raise OSError("first error")
+
+    monkeypatch.setattr(lifecycle, "atomic_write", write)
+    monkeypatch.setattr(journal, "append", fail)
+    with pytest.raises(lifecycle.ApprovalError, match="first error") as err:
+        lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"], confirm_config=shown(py_repo))
+    assert ".seamspec/fingerprints.json could not be put back as it was (still full)" in str(err.value)
+    after = ledger_state(py_repo)
+    assert {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)} == {".seamspec/fingerprints.json"}
+
+
+def while_the_test_runs(monkeypatch: pytest.MonkeyPatch, do: Callable[[], object]) -> None:
+    """Something else happens (in another terminal, say) while an approval runs the rule's test."""
+    real = verifier.run
+
+    def run(*a, **k):
+        monkeypatch.setattr(verifier, "run", real)
+        report = real(*a, **k)
+        do()
+        return report
+
+    monkeypatch.setattr(verifier, "run", run)
+
+
+@pytest.mark.parametrize("code", [PASS, FAIL])
+def test_a_failed_approval_keeps_what_someone_else_confirmed_meanwhile(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    """The undo used to put back the fingerprints from before the test ran, so another review's confirmation
+    was lost (Copilot, #132)."""
+    out = propose(py_repo, code=code)
+    ini = py_repo / ".seamspec/pytest.ini"
+
+    def confirm() -> None:
+        ini.write_text(ini.read_text() + "# confirmed in another review\n")
+        (py_repo / verifier.FINGERPRINTS_REL).write_text(json.dumps(shown(py_repo)))
+        journal.append(Store(py_repo), "inv_00000001", "PROPOSED", "LOCKED", "someone else")
+
+    while_the_test_runs(monkeypatch, confirm)
+    expected = "not passing" if code == FAIL else "runner config changed while"
+    with pytest.raises(lifecycle.ApprovalError, match=expected):
+        lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+    assert verifier.read_fingerprints(py_repo) == shown(py_repo)
+    assert [e["id"] for e in journal.entries(Store(py_repo))] == ["inv_00000001"]
+    assert (py_repo / out["harness_path"]).is_file()
+
+
+def test_a_rule_rejected_while_its_test_runs_is_not_approved(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out, cfg = propose(py_repo), load_config(py_repo)
+    while_the_test_runs(monkeypatch, lambda: lifecycle.reject(Store(py_repo), cfg, out["id"], "not wanted"))
+    with pytest.raises(lifecycle.ApprovalError, match="was changed while its test was running"):
+        lifecycle.approve(Store(py_repo), cfg, out["id"])
+    assert Store(py_repo).get(out["id"]).status == InvStatus.REJECTED
+    assert [e["to"] for e in journal.entries(Store(py_repo))] == ["REJECTED"]
+
+
+def add_second_runner(root: Path) -> None:
+    cfg_file = root / ".seamspec/config.toml"
+    toml = cfg_file.read_text()
+    section = toml[toml.index("[runners.pytest]") :].split("\n\n")[0]
+    cfg_file.write_text(
+        toml + "\n" + section.replace("runners.pytest", "runners.other").replace("test_{id}", "test_o_{id}")
+    )
+
+
+NEW_CODE = PASS.replace("<= 30", "<= 40")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"assertion": "Retry delay never exceeds 40 seconds."}, {}, {"runner": "other"}],
+    ids=["new wording", "only new test code", "another runner"],
+)
+@pytest.mark.parametrize("code", [PASS, FAIL], ids=["old test passes", "old test fails"])
+def test_a_proposal_replaced_while_its_old_test_runs(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch, change: dict, code: str
+) -> None:
+    """The old test stayed in the harness folder, and blocked the next approval (Copilot, #132)."""
+    add_second_runner(py_repo)
+    inv_id = propose(py_repo, code=code)["id"]
+    new: dict = {}
+    while_the_test_runs(monkeypatch, lambda: new.update(propose(py_repo, NEW_CODE, replace_id=inv_id, **change)))
+    with pytest.raises(lifecycle.ApprovalError, match="not passing" if code == FAIL else "was changed while"):
+        lifecycle.approve(Store(py_repo), load_config(py_repo), inv_id)
+    assert not (py_repo / f".seamspec/tests/test_{inv_id}.py").exists()
+    assert [p.name for p in (py_repo / f".seamspec/proposed/{inv_id}").iterdir()] == [Path(new["harness_path"]).name]
+    assert (py_repo / new["harness_path"]).read_text() == NEW_CODE
+    assert journal.entries(Store(py_repo)) == []
+    if "runner" not in change:
+        lifecycle.approve(Store(py_repo), load_config(py_repo), inv_id)
+        assert (py_repo / f".seamspec/tests/test_{inv_id}.py").read_text() == NEW_CODE
+
+
+def test_a_replacement_approved_meanwhile_does_not_leave_the_old_test_behind(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rule is locked, but with the replacement's test, not this one (Copilot, #132)."""
+    add_second_runner(py_repo)
+    inv_id, cfg = propose(py_repo)["id"], load_config(py_repo)
+
+    def replace_and_approve() -> None:
+        propose(py_repo, NEW_CODE, replace_id=inv_id, runner="other")
+        lifecycle.approve(Store(py_repo), cfg, inv_id)
+
+    while_the_test_runs(monkeypatch, replace_and_approve)
+    with pytest.raises(lifecycle.ApprovalError, match="was changed while"):
+        lifecycle.approve(Store(py_repo), cfg, inv_id)
+    inv = Store(py_repo).get(inv_id)
+    assert isinstance(inv, Invariant) and inv.status == InvStatus.LOCKED and inv.verification.runner == "other"
+    assert [p.name for p in (py_repo / ".seamspec/tests").glob("test_*.py")] == [f"test_o_{inv_id}.py"]
+    assert not (py_repo / f".seamspec/proposed/{inv_id}").exists()
+    assert verifier.run(py_repo, cfg, [inv]).passed
+
+
+def test_a_test_edited_while_it_runs_is_not_locked(py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runner had loaded the old code; the new code was hashed and locked without ever running (Copilot, #132)."""
+    out = propose(py_repo)
+    final = py_repo / f".seamspec/tests/test_{out['id']}.py"
+    while_the_test_runs(monkeypatch, lambda: final.write_text(FAIL))
+    with pytest.raises(lifecycle.ApprovalError, match="edited while it was running"):
+        lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+    inv = Store(py_repo).get(out["id"])
+    assert isinstance(inv, Invariant) and inv.status == InvStatus.PROPOSED
+    assert not final.exists() and (py_repo / out["harness_path"]).read_text() == FAIL  # waits for a new review
+
+
+def test_a_replacement_cannot_reopen_a_rule_approved_meanwhile(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inv_id, real = propose(py_repo)["id"], lifecycle.proposed_path
+
+    def path(*a: object) -> str:  # called after the replacement has read the record, before it writes
+        monkeypatch.setattr(lifecycle, "proposed_path", real)
+        lifecycle.approve(Store(py_repo), load_config(py_repo), inv_id)
+        return real(*a)
+
+    monkeypatch.setattr(lifecycle, "proposed_path", path)
+    with pytest.raises(lifecycle.LifecycleError, match="changed in the meantime"):
+        propose(py_repo, NEW_CODE, replace_id=inv_id)
+    inv = Store(py_repo).get(inv_id)
+    assert isinstance(inv, Invariant) and inv.status == InvStatus.LOCKED
+    assert not (py_repo / f".seamspec/proposed/{inv_id}").exists()
+
+
+def test_a_record_that_becomes_unreadable_while_its_test_runs(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = propose(py_repo)
+    record = Store(py_repo).path_for(out["id"])
+    good = record.read_bytes()
+    while_the_test_runs(monkeypatch, lambda: record.write_bytes(b"\xff\xfe" + good))
+    with pytest.raises(lifecycle.ApprovalError, match=f"was not approved: .*{out['id']}.json"):
+        lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+    assert (py_repo / out["harness_path"]).is_file()
+    record.write_bytes(good)
+    lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+
+
+def test_an_approval_is_written_under_the_ledger_lock(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out, real, held = propose(py_repo), journal.append, []
+
+    def append(*a: object, **k: object) -> None:
+        with pytest.raises(filelock.Timeout):
+            Store(py_repo).lock.acquire(timeout=0)
+        held.append(True)
+        real(*a, **k)
+
+    monkeypatch.setattr(journal, "append", append)
+    lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+    assert held == [True]
+    with Store(py_repo).lock.acquire(timeout=0):  # and released afterwards
+        pass
+
+
+def test_an_interrupt_right_after_the_last_write_leaves_the_rule_approved(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out, real = propose(py_repo), Store.save
+
+    def save(self: Store, record: Invariant) -> None:
+        real(self, record)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(Store, "save", save)
+        with pytest.raises(KeyboardInterrupt):
+            lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+    store = Store(py_repo)
+    inv = store.get(out["id"])
+    assert isinstance(inv, Invariant) and inv.status == InvStatus.LOCKED
+    assert verifier.run(py_repo, load_config(py_repo), [inv]).passed
+    assert journal.unjournaled_changes(store) == []
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs a file this user can't read")
+def test_a_decision_that_cannot_be_opened_is_an_approval_error(py_repo: Path, human: None) -> None:
+    """It ended in a traceback: the file was read before errors were handled (Copilot, #132)."""
+    out = propose(py_repo, adr_draft={"context": "c", "decision": "d", "consequences": []})
+    path = adr.path_for(Store(py_repo), out["adr_id"])
+    assert path is not None
+    before = ledger_state(py_repo)
+    path.chmod(0)
+    try:
+        with pytest.raises(lifecycle.ApprovalError, match="was not approved: .*Permission denied"):
+            lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+    finally:
+        path.chmod(0o644)
+    assert ledger_state(py_repo) == before
+
+
+@pytest.mark.parametrize("why", ["failing test", "interrupt"])
+def test_a_test_that_cannot_be_moved_back_is_named(
+    py_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], why: str
+) -> None:
+    out = propose(py_repo, code=FAIL)
+    final = f".seamspec/tests/test_{out['id']}.py"
+    real = os.replace
+
+    def replace(src: Path, dst: Path) -> None:
+        if Path(dst) == py_repo / out["harness_path"]:
+            raise OSError("No space left on device")
+        real(src, dst)
+
+    def interrupt() -> None:
+        assert (py_repo / out["harness_path"]).parent.is_dir()  # kept, so the way back needs no disk space
+        if why == "interrupt":
+            raise KeyboardInterrupt
+
+    while_the_test_runs(monkeypatch, interrupt)
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(KeyboardInterrupt if why == "interrupt" else lifecycle.ApprovalError) as err:
+        lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+    said = capsys.readouterr().err if why == "interrupt" else str(err.value)
+    assert f"move {final} to {out['harness_path']}" in said and "No space left" in said
+    assert why == "interrupt" or "not passing" in said  # the first reason is still there
+
+
+def test_an_approved_rule_leaves_no_empty_proposal_folder(py_repo: Path, human: None) -> None:
+    out = propose(py_repo)
+    lifecycle.approve(Store(py_repo), load_config(py_repo), out["id"])
+    assert not (py_repo / out["harness_path"]).parent.exists()
+
+
+def test_a_journal_line_is_written_whole_or_not_at_all(py_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = Store(py_repo)
+    journal.append(store, "inv_00000001", "PROPOSED", "LOCKED", "a")
+    before = (store.local / journal.JOURNAL).read_bytes()
+
+    def half_open(*a: object, **k: object):
+        f = open(*a, **k)  # noqa: SIM115
+
+        class Half:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                f.close()
+
+            def __getattr__(self, name: str):
+                return getattr(f, name)
+
+            def write(self, data: bytes) -> None:
+                f.write(data[: len(data) // 2])
+                f.flush()
+                raise OSError("No space left on device")
+
+        return Half()
+
+    with monkeypatch.context() as m:
+        m.setattr(journal, "open", half_open, raising=False)
+        with pytest.raises(OSError, match="No space"):
+            journal.append(store, "inv_00000002", "PROPOSED", "LOCKED", "a")
+    assert (store.local / journal.JOURNAL).read_bytes() == before
+
+
+def test_half_a_journal_line_does_not_swallow_the_next_entry(py_repo: Path) -> None:
+    store = Store(py_repo)
+    (store.local / journal.JOURNAL).write_text('{"id": "inv_0000')  # killed while writing
+    journal.append(store, "inv_00000002", "PROPOSED", "LOCKED", "a")
+    assert [e["id"] for e in journal.entries(store)] == ["inv_00000002"]

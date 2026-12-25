@@ -355,12 +355,13 @@ def verify(scope: Literal["changed", "all"] = "all", roots: SessionRoots = None)
         if not allowed:
             return {"error": "not_permitted", "message": f"SeamSpec can't run tests here: {why}."}
         locked = [i for i in svc.store.load_all("inv") if isinstance(i, Invariant) and i.status == InvStatus.LOCKED]
+        total = len(locked)
         if scope == "changed":
             files = tree.changed_files(svc.root)
             if files is not None:
                 locked = [i for i in locked if any(matches(i.scope.paths, f) for f in files)]
         report = verifier.run(svc.root, svc.cfg, locked)
-        verifier.save_last(svc.root, report)
+        verifier.save_last(svc.root, report, total)
         return {
             "passed": report.passed,
             "checked": [i.id for i in locked],

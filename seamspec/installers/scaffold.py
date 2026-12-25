@@ -131,7 +131,7 @@ def _record_initial_fingerprints(root: Path, report: InitReport) -> None:
     if path.exists():
         report.add(FINGERPRINTS_REL.as_posix(), "kept")
         return
-    confirm_fingerprints(root, current_fingerprints(root, load_config(root)))
+    confirm_fingerprints(Store(root), current_fingerprints(root, load_config(root)))
     report.add(FINGERPRINTS_REL.as_posix(), "created")
 
 

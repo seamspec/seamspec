@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core import commands
+from ..core.config import ConfigError, VerifyCfg, load_config
 from ..core.store import atomic_write
 from . import directive
 from .scaffold import merge_gitignore
@@ -107,12 +108,22 @@ def mcp_entry(host: str, root: Path | None = None) -> tuple[str, list[str], dict
     return ".agents/mcp_config.json", ["mcpServers", "seamspec"], server
 
 
-def hook_entries(host: str) -> tuple[str, dict[str, Any]]:
+def _loop_limit(root: Path) -> int:
+    """How often Cursor lets the Stop check send the agent back: the project's `verify.max_stop_retries`.
+    SeamSpec keeps its own count, so this only has to be high enough. At least 1, since a retry budget of 0
+    never sends anything back anyway."""
+    try:
+        return max(1, load_config(root).verify.max_stop_retries)
+    except (OSError, ConfigError):  # not set up yet, or a broken config, which `init` and `doctor` report
+        return VerifyCfg().max_stop_retries
+
+
+def hook_entries(host: str, root: Path) -> tuple[str, dict[str, Any]]:
     """(file, the structure SeamSpec adds to it)."""
     if host == "cursor":
         return ".cursor/hooks.json", {"version": 1, "hooks": {
             "sessionStart": [{"command": _hook(host, "session-start")}],
-            "stop": [{"command": _hook(host, "stop"), "timeout": STOP_TIMEOUT, "loop_limit": 3}],
+            "stop": [{"command": _hook(host, "stop"), "timeout": STOP_TIMEOUT, "loop_limit": _loop_limit(root)}],
         }}  # fmt: skip
     if host == "vscode":
         # `version` and `timeoutSec` make the same file load in the Copilot agent (VS Code's Copilot
@@ -182,8 +193,10 @@ def _ours(entry: Any) -> bool:
 
 def install_hooks(root: Path, host: str) -> Change:
     """Add SeamSpec's hook entries. An entry already running `seamspec hook <host> <event>` is left as
-    it is, so a hand-tuned timeout survives a rerun; anyone else's hooks are never touched."""
-    rel, ours = hook_entries(host)
+    it is, so a hand-tuned timeout survives a rerun; anyone else's hooks are never touched. Only a Cursor
+    `loop_limit` below the project's `verify.max_stop_retries` is raised to it: it would cut retries short.
+    0 is kept: SeamSpec never wrote it, so someone turned Cursor's follow-ups off."""
+    rel, ours = hook_entries(host, root)
     data = _read_json(root / rel)
     if data is None:
         return Change(rel, "skipped (not a JSON object: add SeamSpec's hooks by hand)")
@@ -210,6 +223,8 @@ def install_hooks(root: Path, host: str) -> Change:
                     if key == "timeoutSec":
                         value = e.get("timeout", value)
                     e.setdefault(key, value)
+                    if key == "loop_limit" and type(e[key]) is int and 0 < e[key] < value:
+                        e[key] = value
     return _write_json(root, rel, before, data, (root / rel).is_file())
 
 

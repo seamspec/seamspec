@@ -178,6 +178,8 @@ def show_config_changes(store: Store, cfg: Config) -> dict[str, str]:
     """Print changed runner config files in full. Returns the fingerprints of exactly the bytes
     that were read for display, so a confirmation can be bound to what the human saw."""
     confirmed = verifier.read_fingerprints(store.root)
+    if problem := verifier.fingerprints_problem(store.root):
+        typer.echo(f"  {problem}.")
     shown: dict[str, str] = {}
     for runner in cfg.runners.values():
         for rel in runner.config_files:
@@ -188,7 +190,7 @@ def show_config_changes(store: Store, cfg: Config) -> dict[str, str]:
             data = path.read_bytes()
             shown[rel] = sha256_bytes(data)
             if shown[rel] != confirmed.get(rel):
-                typer.echo(f"  {rel}: changed since it was last confirmed")
+                typer.echo(f"  {rel}: " + ("to confirm again" if problem else "changed since it was last confirmed"))
                 for line in data.decode("utf-8", errors="replace").splitlines():
                     typer.echo(f"    | {line}")
     return shown
@@ -360,10 +362,13 @@ def _review_config(store: Store, cfg: Config) -> bool:
     typer.echo("\n== Runner config changes (these control how every locked test runs)")
     shown = show_config_changes(store, cfg)
     if typer.confirm("Confirm these runner config changes?", default=False):
-        if verifier.current_fingerprints(store.root, cfg) != shown:
+        with store.lock:
+            unchanged = verifier.current_fingerprints(store.root, cfg) == shown
+            if unchanged:
+                verifier.confirm_fingerprints(store, shown)
+        if not unchanged:
             typer.echo("  the files changed again while you were reviewing them: not confirmed. Run review again.")
             return False
-        verifier.confirm_fingerprints(store.root, shown)
         typer.echo("  confirmed.")
         return True
     typer.echo("  not confirmed: approvals are blocked, and every locked rule fails verification until you do.")

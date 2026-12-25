@@ -42,12 +42,13 @@ def _current_umask() -> int:
     return mask
 
 
-def atomic_write(path: Path, text: str, newline: str | None = None) -> None:
+def atomic_write(path: Path, text: str | bytes, newline: str | None = None) -> None:
     """Write via temp file + fsync + os.replace so readers never see partial files.
 
     mkstemp creates owner-only (0600) files, so the final mode is set explicitly: an existing
     file keeps its mode, a new one gets the usual 0666 minus the umask (typically 0644).
-    `newline` is what each "\\n" in `text` is written as (default: the platform's, as `open()` does)."""
+    `newline` is what each "\\n" in `text` is written as (default: the platform's, as `open()` does).
+    Bytes are written as they are."""
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         mode = path.stat().st_mode & 0o7777
@@ -55,7 +56,8 @@ def atomic_write(path: Path, text: str, newline: str | None = None) -> None:
         mode = 0o666 & ~_current_umask()
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
+        raw = isinstance(text, bytes)
+        with os.fdopen(fd, "wb") if raw else os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
             f.write(text)
             f.flush()
             if hasattr(os, "fchmod"):  # POSIX; Windows has no Unix modes
@@ -80,7 +82,9 @@ class Store:
         self.base = root / ".seamspec"
         self.local = self.base / ".local"
         self.local.mkdir(parents=True, exist_ok=True)
-        self._lock = FileLock(str(self.local / "store.lock"), timeout=10)
+        # Every writer of the ledger, the journal, a decision's status or the fingerprints holds it, so an
+        # approval can undo its own writes without touching anyone else's (§19.8). Re-entrant per Store.
+        self.lock = FileLock(str(self.local / "store.lock"), timeout=10)
 
     def _folder(self, prefix: str) -> Path:
         return self.base / KINDS[prefix][0]
@@ -98,7 +102,7 @@ class Store:
     def create(self, record: Record) -> Path:
         """Save a new record; refuses to overwrite an existing id."""
         path = self.path_for(record.id)
-        with self._lock:
+        with self.lock:
             if path.exists():
                 raise DuplicateRecord(record.id)
             atomic_write(path, record.model_dump_json(indent=2) + "\n")
@@ -107,14 +111,14 @@ class Store:
     def save(self, record: Record) -> Path:
         """Create or replace a record."""
         path = self.path_for(record.id)
-        with self._lock:
+        with self.lock:
             atomic_write(path, record.model_dump_json(indent=2) + "\n")
         return path
 
     def _load(self, path: Path, model: type[BaseModel]) -> Record:
         try:
             return model.model_validate_json(path.read_text(encoding="utf-8"))  # type: ignore[return-value]
-        except (OSError, ValidationError) as exc:
+        except (OSError, UnicodeError, ValidationError) as exc:
             raise RecordError(f"{path.relative_to(self.root).as_posix()}: {exc}") from exc
 
     def load_all(self, prefix: str) -> list[Record]:

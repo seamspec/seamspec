@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from seamspec.adapters import claude
-from seamspec.core import hookguard
+from seamspec.core import hookguard, journal
 from seamspec.core.store import Store
 from seamspec.installers import scaffold
 
@@ -177,6 +177,18 @@ def test_hooks_present_at_session_start_are_left_alone(git_repo: Path) -> None:
     assert config_change(git_repo, settings) is None
     write(settings, {"hooks": {**hook_doc()["hooks"], **hook_doc("ElicitationResult")["hooks"]}})
     assert config_change(git_repo, settings) is not None  # a second, new hook
+
+
+def test_config_change_blocks_even_when_the_journal_cannot_be_written(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*_a: object, **_k: object) -> None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(journal, "note", full)
+    settings = write(git_repo / ".claude" / "settings.local.json", hook_doc())
+    out = config_change(git_repo, settings)
+    assert out is not None and out["decision"] == "block"
 
 
 def test_config_change_is_off_without_chat_approvals(git_repo: Path) -> None:

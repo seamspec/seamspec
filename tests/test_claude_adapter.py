@@ -599,3 +599,16 @@ def test_the_summary_stays_under_claude_codes_hook_limit(git_repo: Path) -> None
         store.create(make_dead_end(f"de_{i:08x}", failure_symptom="It failed for a long reason. " * 30))
     text = claude.session_summary(store)
     assert text is not None and len(text) <= claude.SESSION_MAX_CHARS and "400 rules in force" in text
+
+
+def test_a_scoped_stop_saves_how_many_rules_it_checked(git_repo: Path, human: None) -> None:
+    from .conftest import git
+
+    lock(git_repo)
+    set_config(git_repo, 'run_on_stop = "auto"', 'run_on_stop = "scoped"')
+    git(git_repo, "add", "-A")
+    git(git_repo, "commit", "-qm", "rule")
+    (git_repo / "notes.txt").write_text("outside the rule's scope")
+    assert stop(git_repo) is None
+    last = json.loads((git_repo / ".seamspec/.local/last_verify.json").read_text())
+    assert (last["passed"], last["checked"], last["locked"]) == (True, 0, 1)

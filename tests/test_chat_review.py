@@ -177,9 +177,13 @@ def test_an_answer_without_the_dialog_code_is_refused(project: Path) -> None:
     assert any(line.get("event") == "chat_answer_rejected" for line in _journal_lines(project))
 
 
-def test_runner_config_changes_keep_approval_in_the_terminal(project: Path) -> None:
+@pytest.mark.parametrize(
+    ("rel", "text"),
+    [("pytest.ini", "[pytest]\naddopts = -p no:cacheprovider\n"), ("fingerprints.json", "<<<<<<< HEAD\n{}\n")],
+)
+def test_runner_config_changes_keep_approval_in_the_terminal(project: Path, rel: str, text: str) -> None:
     propose(project)
-    (project / ".seamspec/pytest.ini").write_text("[pytest]\naddopts = -p no:cacheprovider\n")
+    (project / ".seamspec" / rel).write_text(text)
     human = Human(pick("skip"))
     review(human)
     message, choices = human.shown[0]

@@ -129,11 +129,17 @@ def load_all(store: Store) -> list[Adr]:
 
 
 def get(store: Store, adr_id: str) -> Adr:
-    if not ADR_ID_RE.match(adr_id):
+    path = path_for(store, adr_id)
+    if path is None:
         raise KeyError(adr_id)
-    for p in _folder(store).glob(f"{adr_id}-*.md"):
-        return parse(p.read_text(encoding="utf-8"), p)
-    raise KeyError(adr_id)
+    return parse(path.read_text(encoding="utf-8"), path)
+
+
+def path_for(store: Store, adr_id: str) -> Path | None:
+    """The decision's file, readable or not; None when there is none."""
+    if not ADR_ID_RE.match(adr_id):
+        return None
+    return next(iter(_folder(store).glob(f"{adr_id}-*.md")), None)
 
 
 def create(
@@ -170,12 +176,13 @@ def create(
 
 
 def set_status(store: Store, adr_id: str, status: AdrStatus, superseded_by: str | None = None) -> Adr:
-    adr = get(store, adr_id)
-    adr.status = status
-    if superseded_by is not None:
-        adr.superseded_by = superseded_by
-    assert adr.path is not None
-    atomic_write(adr.path, _render(adr))
+    with store.lock:
+        adr = get(store, adr_id)
+        adr.status = status
+        if superseded_by is not None:
+            adr.superseded_by = superseded_by
+        assert adr.path is not None
+        atomic_write(adr.path, _render(adr))
     return adr
 
 

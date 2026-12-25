@@ -26,7 +26,7 @@ from . import reports
 from .config import Config, RunnerCfg
 from .hashing import sha256_file, sha256_text
 from .models import Invariant, InvStatus, utcnow
-from .store import atomic_write
+from .store import Store, atomic_write
 
 FINGERPRINTS_REL = Path(".seamspec") / "fingerprints.json"
 LAST_VERIFY_REL = Path(".seamspec") / ".local" / "last_verify.json"
@@ -53,6 +53,7 @@ class RunnerResult:
     incomplete: bool = False  # not run, or cut off, because the overall deadline was reached
     failed_ids: list[str] | None = None  # None = not attributed; the whole group counts as failing
     could_not_run: bool = False  # missing runner executable or unknown runner: no test ran at all
+    no_report: bool = False  # the runner failed without the report it was asked for: which tests ran is unknown
     # What failed, per invariant, when the runner's report says (the readable summary, ADR-20261013-4e9b).
     checks: dict[str, list[reports.FailedCheck]] = field(default_factory=dict)
 
@@ -72,6 +73,17 @@ class VerifyReport:
             if not r.passed and not r.incomplete:
                 ids.extend(r.failed_ids if r.failed_ids is not None else r.invariant_ids)
         return sorted(set(ids))
+
+    @property
+    def checked(self) -> int:
+        """How many rules this run reached a result for: not those of a runner that couldn't start, was
+        stopped by a timeout or the deadline, or failed without a report."""
+        ran = sum(
+            len(r.invariant_ids)
+            for r in self.results
+            if not (r.incomplete or r.timed_out or r.could_not_run or r.no_report)
+        )
+        return ran + len(self.integrity_failures)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -102,12 +114,37 @@ def check_integrity(root: Path, inv: Invariant) -> str | None:
     return None
 
 
-def read_fingerprints(root: Path) -> dict[str, str]:
+def parse_fingerprints(text: str) -> dict[str, str]:
+    """Raises ValueError when `text` isn't a JSON object."""
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    return {str(k): str(v) for k, v in data.items()}
+
+
+def _saved_fingerprints(root: Path) -> tuple[dict[str, str], str | None]:
+    """(what a human confirmed, why the file can't be read). An unreadable file, e.g. one with merge
+    conflict markers, confirms nothing: checks fail and say so, instead of crashing."""
     path = root / FINGERPRINTS_REL
     if not path.is_file():
-        return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        return {}, None
+    try:
+        return parse_fingerprints(path.read_text(encoding="utf-8")), None
+    except (OSError, ValueError) as exc:  # ValueError covers bad JSON and bad UTF-8
+        return {}, (
+            f"{FINGERPRINTS_REL.as_posix()}: can't be read ({exc}). Resolve the merge conflict or restore the file"
+            " from git, or confirm the runner config again with `seamspec review`"
+        )
+
+
+def read_fingerprints(root: Path) -> dict[str, str]:
+    """What a human confirmed; empty when the file is missing or can't be read (`fingerprints_problem`)."""
+    return _saved_fingerprints(root)[0]
+
+
+def fingerprints_problem(root: Path) -> str | None:
+    """Why the confirmed fingerprints can't be read, or None."""
+    return _saved_fingerprints(root)[1]
 
 
 def current_fingerprints(root: Path, cfg: Config) -> dict[str, str]:
@@ -120,24 +157,26 @@ def current_fingerprints(root: Path, cfg: Config) -> dict[str, str]:
     }
 
 
-def confirm_fingerprints(root: Path, prints: dict[str, str]) -> None:
+def confirm_fingerprints(store: Store, prints: dict[str, str]) -> None:
     """Record runner config a human has just confirmed (`init`, approval, review)."""
-    atomic_write(root / FINGERPRINTS_REL, json.dumps(prints, indent=2, sort_keys=True) + "\n")
+    with store.lock:
+        atomic_write(store.root / FINGERPRINTS_REL, json.dumps(prints, indent=2, sort_keys=True) + "\n")
 
 
 def check_fingerprints(root: Path, cfg: Config, confirmed: dict[str, str] | None = None) -> list[str]:
     """Runner config files must match what a human confirmed (§12.2). `approve` passes the hashes
     the human is confirming right now, so a failed approval writes nothing (§19.8)."""
+    unreadable = None
     if confirmed is None:
-        confirmed = read_fingerprints(root)
-    problems = []
+        confirmed, unreadable = _saved_fingerprints(root)
+    problems = [unreadable] if unreadable else []
     for runner in cfg.runners.values():
         for rel in runner.config_files:
             f = root / rel
             actual = sha256_file(f) if f.is_file() else None
             if actual is None:
                 problems.append(f"{rel}: runner config file is missing")
-            elif actual != confirmed.get(rel):
+            elif not unreadable and actual != confirmed.get(rel):  # unreadable: said once, above
                 problems.append(f"{rel}: changed since it was last confirmed in `seamspec review`")
     return problems
 
@@ -273,6 +312,9 @@ def _invoke(
             timed_out=True,
             incomplete=cut_by_deadline,
         )
+    except BaseException:  # Ctrl-C doesn't reach the runner: it has its own session, so stop it here
+        _kill_group(proc)
+        raise
 
     stdout = stdout or ""
     attributed: reports.Attribution | None = None
@@ -299,7 +341,14 @@ def _invoke(
                 ]
     output = _truncate(output, cfg.verify.max_output_chars)
     return RunnerResult(
-        name, ids, passed, output, time.monotonic() - start, failed_ids=failed_ids, checks={} if passed else checks
+        name,
+        ids,
+        passed,
+        output,
+        time.monotonic() - start,
+        failed_ids=failed_ids,
+        no_report=not passed and attributed is None and runner.report != "none",
+        checks={} if passed else checks,
     )
 
 
@@ -354,15 +403,19 @@ def run(
             and 1 < len(invs) <= cfg.verify.isolate_on_failure
         ):
             alone: list[str] = []
+            unknown = False
             for inv in invs:
                 single = _invoke(root, cfg, name, runner, [inv], deadline, first_on_path)
                 if single.incomplete:
                     alone = []  # out of time: keep the group result unattributed
+                    unknown = result.no_report
                     break
+                unknown = unknown or single.no_report or single.timed_out
                 if not single.passed:
                     alone.append(inv.id)
                     result.checks.update(single.checks)
             result.failed_ids = alone or None
+            result.no_report = unknown
         report.results.append(result)
 
     report.incomplete = any(r.incomplete for r in report.results)
@@ -375,7 +428,9 @@ def run(
     return report
 
 
-def save_last(root: Path, report: VerifyReport) -> None:
-    """Record the latest result for `seamspec status` and the Stop hook (§12.2)."""
-    data = {"at": utcnow().isoformat().replace("+00:00", "Z"), **report.to_dict()}
+def save_last(root: Path, report: VerifyReport, locked: int) -> None:
+    """Record the latest result for `seamspec status` and the Stop hook (§12.2). `locked`: how many rules
+    are locked, so a run of only some of them (`--changed`, a scoped Stop) isn't shown as a full one."""
+    at = utcnow().isoformat().replace("+00:00", "Z")
+    data = {"at": at, "checked": report.checked, "locked": locked, **report.to_dict()}
     atomic_write(root / LAST_VERIFY_REL, json.dumps(data, indent=2) + "\n")

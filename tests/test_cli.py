@@ -8,10 +8,12 @@ from typer.testing import CliRunner
 
 from seamspec import __version__
 from seamspec.cli import app
+from seamspec.core import lifecycle
+from seamspec.core.config import load_config
 from seamspec.core.models import InvStatus
 from seamspec.core.store import Store
 
-from .conftest import make_dead_end, make_invariant
+from .conftest import git, make_dead_end, make_invariant
 
 runner = CliRunner()
 
@@ -116,3 +118,47 @@ def test_context_from_subdirectory(in_repo: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.chdir(sub)
     text = runner.invoke(app, ["context", "redis.py"]).output
     assert "src/queue/redis.py is governed by" in text
+
+
+@pytest.mark.parametrize(
+    ("last", "shown"),
+    [
+        ({"passed": True, "checked": 15, "locked": 15}, "passed (15 of 15 rules)"),
+        ({"passed": True, "checked": 3, "locked": 15}, "passed (3 of 15 rules)"),
+        ({"passed": True, "checked": 0, "locked": 15}, "nothing to check (0 of 15 rules)"),
+        ({"passed": True, "checked": 0, "locked": 0}, "no locked rules yet"),
+        ({"passed": False, "checked": 3, "locked": 3, "failing_ids": ["inv_1"]}, "FAILED (3 of 3 rules)"),
+        ({"passed": False, "checked": 2, "locked": 9, "incomplete": True}, "ran out of time (2 of 9 rules)"),
+        ({"passed": True}, "passed"),  # saved by an older SeamSpec
+        ([], "never"),
+    ],
+)
+def test_status_says_how_many_rules_the_last_verify_covered(in_repo: Path, last: object, shown: str) -> None:
+    path = in_repo / ".seamspec/.local/last_verify.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(last))
+    lines = runner.invoke(app, ["status"]).output.splitlines()
+    assert [line.strip() for line in lines if "last verify" in line] == [f"last verify {shown}"]
+
+
+def test_a_changed_run_that_matches_no_rule_is_not_shown_as_a_pass(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from .test_lifecycle import propose
+
+    monkeypatch.chdir(git_repo)
+    monkeypatch.setenv("SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE", "1")
+    lifecycle.approve(Store(git_repo), load_config(git_repo), propose(git_repo)["id"])
+    git(git_repo, "add", "-A")
+    git(git_repo, "commit", "-qm", "rule")
+    assert runner.invoke(app, ["verify", "--changed", "--ci"]).exit_code == 0
+    assert "nothing to check (0 of 1 rules)" in runner.invoke(app, ["status"]).output
+
+
+def test_init_in_a_subfolder_of_a_repository_says_nothing_about_git(tmp_path: Path) -> None:
+    git(tmp_path, "init", "-q")
+    project = tmp_path / "services/api"
+    project.mkdir(parents=True)
+    (project / "pyproject.toml").write_text("")
+    result = runner.invoke(app, ["init", "--path", str(project)])
+    assert result.exit_code == 0 and "not a git repository" not in result.output

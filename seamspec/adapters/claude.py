@@ -14,6 +14,7 @@ JSON printed to stdout; the exit code is always 0, so a crash in SeamSpec can't 
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -187,6 +188,7 @@ def stop(payload: dict[str, Any], store: Store, cfg: Config) -> dict[str, Any] |
         return None
 
     locked = [i for i in store.load_all("inv") if isinstance(i, Invariant) and i.status == InvStatus.LOCKED]
+    total = len(locked)
     selection = cfg.verify.run_on_stop
     if selection == "auto":
         selection = "all" if len(locked) < cfg.verify.stop_all_threshold else "scoped"
@@ -195,7 +197,7 @@ def stop(payload: dict[str, Any], store: Store, cfg: Config) -> dict[str, Any] |
         if changed is not None:
             locked = [i for i in locked if any(matches(i.scope.paths, f) for f in changed)]
     report = verifier.run(store.root, cfg, locked, deadline=deadline)
-    verifier.save_last(store.root, report)
+    verifier.save_last(store.root, report, total)
 
     if report.passed and not journal_problems:
         state.last_green_fingerprint = fingerprint
@@ -433,7 +435,8 @@ def config_change(payload: dict[str, Any], store: Store, cfg: Config) -> dict[st
     new = [p for p in problems if p not in _hook_baseline(store)]
     if not new:
         return None
-    journal.note(store, "config_change_blocked", source=payload.get("source"), file=changed, problems=new)
+    with contextlib.suppress(OSError):  # the change is blocked even when that can't be recorded
+        journal.note(store, "config_change_blocked", source=payload.get("source"), file=changed, problems=new)
     return {"decision": "block", "reason": "SeamSpec: this change adds a hook that could answer its approval "
             "dialogs: " + "; ".join(new)}  # fmt: skip
 
