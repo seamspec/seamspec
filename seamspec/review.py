@@ -15,6 +15,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import typer
 
@@ -315,6 +316,16 @@ def pending_decisions(store: Store) -> list[adr.Adr]:
     return sorted((a for a in adr.load_all(store) if a.status == "PROPOSED" and not a.invariants), key=lambda a: a.id)
 
 
+def note_damaged_decisions(store: Store) -> None:
+    for problem in adr.load(store)[1]:
+        typer.echo(_style(f"! a decision can't be read, so it isn't listed: {problem}", bold=True))
+
+
+def _note_decision(out: dict[str, Any]) -> None:
+    if "decision_problem" in out:
+        typer.echo(_style(f"  ! {out['decision_problem']}", bold=True))
+
+
 def run(store: Store, cfg: Config, full: bool = False) -> Tally:
     """`full`: print each test and decision in full, not only its card (`seamspec review --full`)."""
     tally = Tally()
@@ -325,6 +336,7 @@ def run(store: Store, cfg: Config, full: bool = False) -> Tally:
     proposals = [p for p in proposals if p.id not in paired]
     decisions = pending_decisions(store)
     config_changed = bool(verifier.check_fingerprints(store.root, cfg))
+    note_damaged_decisions(store)
     if not (config_changed or dead_ends or reqs or proposals or decisions):
         typer.echo("Nothing to review.")
         _save_review(store, started)
@@ -377,7 +389,7 @@ def _review_decisions(store: Store, decisions: list[adr.Adr], tally: Tally, full
         except KeyError:
             _gone(queued.id)
             continue
-        except (adr.AdrError, UnicodeError) as exc:
+        except adr.AdrError as exc:
             typer.echo(f"\n  {queued.id} can't be read, so it isn't shown: {exc}")
             tally.skipped.append(queued.id)
             continue
@@ -513,9 +525,10 @@ def _review_requests(
             tally.declined.append(req.invariant_id)
             if swap and typer.confirm(f"  Also reject the replacement {req.replacement_id}?", default=True):
                 assert rep is not None
-                lifecycle.reject(store, cfg, rep.id, f"the supersede request for {inv.id} was declined")
+                out = lifecycle.reject(store, cfg, rep.id, f"the supersede request for {inv.id} was declined")
                 tally.rejected.append(rep.id)
                 typer.echo(f"  REJECTED {rep.id}")
+                _note_decision(out)
         else:
             tally.skipped.append(req.invariant_id)
 
@@ -549,6 +562,7 @@ def _approve_request(
     tally.superseded.append(old)
     by = f" (replaced by {out['superseded_by']})" if out["superseded_by"] else " (no replacement)"
     typer.echo(f"  SUPERSEDED {old}{by}")
+    _note_decision(out)
 
 
 def _red_green(store: Store, cfg: Config, shown: lifecycle.Shown) -> None:
@@ -598,6 +612,7 @@ def _review_proposals(
             out = lifecycle.reject(store, cfg, inv.id, reason, as_dead_end=dead)
             tally.rejected.append(inv.id)
             typer.echo(f"  REJECTED {inv.id}" + (f"; dead end {out['dead_end']}" if "dead_end" in out else ""))
+            _note_decision(out)
         else:
             tally.skipped.append(inv.id)
 

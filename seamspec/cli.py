@@ -15,7 +15,20 @@ import typer
 
 from . import __version__
 from . import review as review_mod
-from .core import braindump, catches, failtext, journal, lifecycle, requests, snapshot, specdoc, tree, trust, verifier
+from .core import (
+    adr,
+    braindump,
+    catches,
+    failtext,
+    journal,
+    lifecycle,
+    requests,
+    snapshot,
+    specdoc,
+    tree,
+    trust,
+    verifier,
+)
 from .core.config import ConfigError, load_config
 from .core.context import constraints_for
 from .core.models import DeadEnd, Invariant, InvStatus
@@ -546,6 +559,7 @@ def _status_data(store: Store, cfg: Any) -> dict[str, Any]:
         + len(requests.pending_supersede_ids(store))
         + len(review_mod.pending_decisions(store)),
         "supersede_requests": sorted(requests.pending_supersede_ids(store)),
+        "unreadable_decisions": adr.load(store)[1],
         "braindump": {
             "new_notes": len(braindump.pending(store, cfg.braindump.path, cfg.braindump.marker)),
             "planned": len(braindump.planned(store, cfg.braindump.path, cfg.braindump.marker)),
@@ -599,6 +613,8 @@ def status(as_json: Annotated[bool, typer.Option("--json", help="Machine-readabl
         )
     if data["awaiting_review"]:
         typer.echo(f"{data['awaiting_review']} awaiting review: run `seamspec review`.")
+    for problem in data["unreadable_decisions"]:
+        typer.echo(f"A decision can't be read, so it isn't counted: {problem}")
     if data["braindump"]["planned"]:
         typer.echo(
             f"{data['braindump']['planned']} planned rule(s) from {cfg.braindump.path}, waiting for their code"
@@ -931,6 +947,8 @@ def reject(
         raise _fail(str(exc)) from None
     extra = f"; dead end {out['dead_end']} recorded" if "dead_end" in out else ""
     typer.echo(f"REJECTED {inv_id}{extra}")
+    if "decision_problem" in out:
+        typer.echo(f"  ! {out['decision_problem']}")
 
 
 @app.command()
@@ -966,6 +984,8 @@ def supersede(
     except (lifecycle.LifecycleError, KeyError) as exc:
         raise _fail(str(exc)) from None
     typer.echo(f"SUPERSEDED {inv_id}" + (f" by {out['superseded_by']}" if out["superseded_by"] else ""))
+    if "decision_problem" in out:
+        typer.echo(f"  ! {out['decision_problem']}")
 
 
 @app.command("retire-dead-end")

@@ -366,7 +366,12 @@ def _apply_supersede(store: Store, cfg: Config, state: dict[str, Any], inv_id: s
     except lifecycle.LifecycleError as exc:  # e.g. the replacement was rejected meanwhile
         return _next(state, f"{inv_id}: not superseded, the rule stays locked: {str(exc).splitlines()[0]}")
     rep = out.get("superseded_by")
-    return _next(state, f"{inv_id}: superseded" + (f" by {rep}" if rep else "") + (f" ({req.reason})" if req else ""))
+    said = f"{inv_id}: superseded" + (f" by {rep}" if rep else "") + (f" ({req.reason})" if req else "")
+    return _next(state, said + _decision_note(out))
+
+
+def _decision_note(out: dict[str, Any]) -> str:
+    return f"; {out['decision_problem']}" if "decision_problem" in out else ""
 
 
 def _apply_proposal(store: Store, cfg: Config, state: dict[str, Any], inv_id: str, choice: str, reason: str,
@@ -402,7 +407,7 @@ def _apply_proposal(store: Store, cfg: Config, state: dict[str, Any], inv_id: st
         out = lifecycle.reject(store, cfg, inv_id, reason, as_dead_end=content.get("also_dead_end") is True,
                                via="chat", client=client)  # fmt: skip
         extra = f"; recorded as dead end {out['dead_end']}" if "dead_end" in out else ""
-        return _next(state, f"{inv_id}: rejected ({reason}){extra}")
+        return _next(state, f"{inv_id}: rejected ({reason}){extra}{_decision_note(out)}")
     try:
         lifecycle.approve(store, cfg, inv_id, via="chat", client=client, shown=shown)
     except lifecycle.LifecycleError as exc:

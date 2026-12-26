@@ -1,7 +1,7 @@
 """Architecture Decision Records: Markdown with a small frontmatter block (SPEC §10.3).
 
 Frontmatter values are written as JSON (valid YAML flow style), so no YAML library is needed:
-`scopes: ["src/queue/**"]`, `supersedes: null`. Trailing `# comments` on unquoted values are ignored,
+`scopes: ["src/queue/**"]`, `supersedes: null`. Trailing ` # comments` are ignored,
 so hand-written ADRs in the same format (e.g. docs/adr/) parse too.
 """
 
@@ -20,6 +20,8 @@ from .store import Store, atomic_write
 
 AdrStatus = Literal["PROPOSED", "ACCEPTED", "SUPERSEDED", "REJECTED"]
 ADR_ID_RE = re.compile(r"^ADR-[0-9]{8}-[a-f0-9]{4}$")
+# What git leaves in a file with an unresolved merge. Not `=======`: it also underlines a Markdown heading.
+CONFLICT = re.compile(r"^(<{7}|>{7}) ", re.MULTILINE)
 FIELDS = ("id", "title", "status", "date", "scopes", "invariants", "supersedes", "superseded_by")
 
 
@@ -52,10 +54,9 @@ def _folder(store: Store) -> Path:
 
 def new_id(store: Store, today: date | None = None) -> str:
     stamp = (today or date.today()).strftime("%Y%m%d")
-    existing = {a.id for a in load_all(store)}
     while True:
         candidate = f"ADR-{stamp}-{secrets.token_hex(2)}"
-        if candidate not in existing:
+        if path_for(store, candidate) is None:  # by file name: a damaged file keeps its id
             return candidate
 
 
@@ -81,15 +82,20 @@ def _render(adr: Adr) -> str:
 
 def _parse_value(raw: str):
     raw = raw.strip()
-    if raw[:1] in ('"', "[", "{") or raw in ("null", "true", "false"):
+    if raw.startswith(('"', "[", "{", "null", "true", "false")):
         try:
-            return json.loads(raw)
+            value, end = json.JSONDecoder().raw_decode(raw)
         except ValueError:
             pass
+        else:
+            if re.match(r"\s*$|\s+#", raw[end:]):  # nothing after it, or a comment
+                return value
     return raw.split(" #", 1)[0].strip()
 
 
 def parse(text: str, path: Path | None = None) -> Adr:
+    if CONFLICT.search(text):
+        raise AdrError(f"{path}: unresolved merge conflict")
     if not text.startswith("---\n"):
         raise AdrError(f"{path}: missing frontmatter")
     try:
@@ -108,13 +114,17 @@ def parse(text: str, path: Path | None = None) -> Adr:
         raise AdrError(f"{path}: bad ADR id {meta['id']!r}")
     if meta["status"] not in ("PROPOSED", "ACCEPTED", "SUPERSEDED", "REJECTED"):
         raise AdrError(f"{path}: bad status {meta['status']!r}")
+    for key in ("scopes", "invariants"):
+        value = meta.setdefault(key, [])  # left out: none. Anything else is never taken for "none"
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise AdrError(f'{path}: {key} must be a list of strings on one line, like ["a", "b"] or []')
     return Adr(
         id=str(meta["id"]),
         title=str(meta["title"]),
         status=meta["status"],
         date=str(meta["date"]),
-        scopes=list(meta.get("scopes") or []),
-        invariants=list(meta.get("invariants") or []),
+        scopes=meta["scopes"],
+        invariants=meta["invariants"],
         supersedes=meta.get("supersedes") or None,
         superseded_by=meta.get("superseded_by") or None,
         body=body.strip(),
@@ -127,18 +137,42 @@ def decode(data: bytes) -> str:
     return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
 
 
-def load_all(store: Store) -> list[Adr]:
+def _read(store: Store, path: Path) -> Adr:
+    """AdrError naming the file, relative to the project, for anything that keeps it from being read."""
+    rel = path.relative_to(store.root)
+    try:
+        record = parse(path.read_text(encoding="utf-8"), rel)
+    except (OSError, UnicodeError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+        raise AdrError(f"{rel.as_posix()}: {reason}") from exc
+    record.path = path
+    return record
+
+
+def load(store: Store) -> tuple[list[Adr], list[str]]:
+    """The decisions that can be read, and one line for each file that can't. A damaged decision enforces
+    nothing, so it doesn't stop a command, but a command that lists decisions names it (ADR-20261225-b4e7)."""
+    records: list[Adr] = []
+    problems: list[str] = []
     folder = _folder(store)
-    if not folder.is_dir():
-        return []
-    return [parse(p.read_text(encoding="utf-8"), p) for p in sorted(folder.glob("ADR-*.md"))]
+    for path in sorted(folder.glob("ADR-*.md")) if folder.is_dir() else []:
+        try:
+            records.append(_read(store, path))
+        except AdrError as exc:
+            problems.append(str(exc))
+    return records, problems
+
+
+def load_all(store: Store) -> list[Adr]:
+    """The decisions that can be read; `load` also says which can't."""
+    return load(store)[0]
 
 
 def get(store: Store, adr_id: str) -> Adr:
     path = path_for(store, adr_id)
     if path is None:
         raise KeyError(adr_id)
-    return parse(path.read_text(encoding="utf-8"), path)
+    return _read(store, path)
 
 
 def path_for(store: Store, adr_id: str) -> Path | None:
@@ -173,7 +207,7 @@ def create(
         date=(today or date.today()).isoformat(),
         scopes=scopes,
         invariants=[i for i, _ in (invariants or [])],
-        body=body,
+        body=CONFLICT.sub(r"    \g<0>", body),  # quoted in the text: indented, so it isn't taken for a real one
         path=_folder(store) / f"{adr_id}-{slugify(title)}.md",
     )
     assert adr.path is not None
@@ -201,5 +235,7 @@ def mark(store: Store, adr: Adr, status: AdrStatus) -> Adr:
 
 def summary(store: Store) -> str:
     """One line per ADR (MCP resource `seamspec://adrs`, §14.2)."""
-    lines = [f"{a.id}: {a.title} [{a.status}] (scopes: {', '.join(a.scopes) or '-'})" for a in load_all(store)]
+    records, problems = load(store)
+    lines = [f"{a.id}: {a.title} [{a.status}] (scopes: {', '.join(a.scopes) or '-'})" for a in records]
+    lines += [f"Can't be read: {p}" for p in problems]
     return "\n".join(lines) or "No ADRs recorded."
