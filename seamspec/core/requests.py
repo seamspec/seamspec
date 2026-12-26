@@ -41,8 +41,9 @@ def _declined_folder(store: Store):
 
 def save(store: Store, req: SupersedeRequest) -> None:
     store.path_for(req.invariant_id)  # validates the id before it becomes a file name
-    atomic_write(_folder(store) / f"{req.invariant_id}.json", json.dumps(asdict(req), indent=2) + "\n")
-    (_declined_folder(store) / f"{req.invariant_id}.json").unlink(missing_ok=True)  # asked again
+    with store.lock:  # as every writer here: `supersede` compares the request and clears it under this lock
+        atomic_write(_folder(store) / f"{req.invariant_id}.json", json.dumps(asdict(req), indent=2) + "\n")
+        (_declined_folder(store) / f"{req.invariant_id}.json").unlink(missing_ok=True)  # asked again
 
 
 def new(invariant_id: str, reason: str, replacement_id: str | None) -> SupersedeRequest:
@@ -68,16 +69,18 @@ def get(store: Store, invariant_id: str) -> SupersedeRequest | None:
 
 def clear(store: Store, invariant_id: str) -> None:
     store.path_for(invariant_id)
-    (_folder(store) / f"{invariant_id}.json").unlink(missing_ok=True)
+    with store.lock:
+        (_folder(store) / f"{invariant_id}.json").unlink(missing_ok=True)
 
 
 def decline(store: Store, invariant_id: str, reason: str = "") -> None:
     """A person declined the request: drop it, and remember that the rule stays."""
-    req = get(store, invariant_id)
-    note = Declined(invariant_id, _now(), reason.strip(), req.reason if req else "")
     store.path_for(invariant_id)
-    atomic_write(_declined_folder(store) / f"{invariant_id}.json", json.dumps(asdict(note), indent=2) + "\n")
-    clear(store, invariant_id)
+    with store.lock:
+        req = get(store, invariant_id)
+        note = Declined(invariant_id, _now(), reason.strip(), req.reason if req else "")
+        atomic_write(_declined_folder(store) / f"{invariant_id}.json", json.dumps(asdict(note), indent=2) + "\n")
+        clear(store, invariant_id)
 
 
 def declined(store: Store) -> dict[str, Declined]:

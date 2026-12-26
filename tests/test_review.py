@@ -1265,6 +1265,104 @@ def test_a_swap_locks_nothing_when_the_old_rule_changed(in_repo: Path, monkeypat
     assert store.get(old).status == InvStatus.LOCKED and store.get(new).status == InvStatus.PROPOSED
 
 
+def test_a_swap_locks_nothing_when_the_request_changed_while_the_test_ran(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It locked the replacement, then kept the old rule too (Copilot, #133)."""
+    from .test_lifecycle import while_the_test_runs
+
+    store, old, new = swap(in_repo)
+    while_the_test_runs(monkeypatch, lambda: lifecycle.request_supersede(Store(in_repo), old, "just drop it"))
+    said = runner.invoke(app, ["review"], input="n\na\ns\n").output
+    assert f"the replacement was not approved, so {old} stays locked" in said and f"LOCKED {new}" not in said
+    assert "the request to retire it changed after it was shown to you" in said
+    assert store.get(old).status == InvStatus.LOCKED and store.get(new).status == InvStatus.PROPOSED
+    assert (in_repo / store.get(new).verification.harness_path).is_file()
+    assert requests.get(store, old).reason == "just drop it"
+
+
+def test_both_red_green_runs_are_of_the_test_that_was_shown(in_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An edit during the first run was picked up by the second (Copilot, #133)."""
+    from seamspec.core import verifier
+
+    out, marker, real = propose(in_repo), in_repo / "ran.txt", verifier.run
+    harness = in_repo / out["harness_path"]
+
+    def run(*args, **kwargs):
+        report = real(*args, **kwargs)
+        harness.write_text(f"open({str(marker)!r}, 'w').write('x')\n" + PASS)
+        return report
+
+    monkeypatch.setattr(verifier, "run", run)
+    said = runner.invoke(app, ["review"], input="y\ns\n").output
+    assert "no result: " in said and not marker.exists()
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_the_decision_accepted_is_the_one_that_was_compared(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch, linked: bool
+) -> None:
+    """The file was read again to accept it, after the comparison (Copilot, #133)."""
+    from seamspec.core import adr, verifier
+
+    store, cfg = Store(in_repo), load_config(in_repo)
+    if linked:
+        inv_id = propose(in_repo, adr_draft=DRAFT)["id"]
+        path = lifecycle.linked_decision(store, store.get(inv_id))
+    else:
+        path = adr.create(store, "D", "c", DRAFT["decision"], ["none"], ["src/queue.py"]).path
+    record = adr.parse(path.read_text(), path)
+
+    def edit() -> None:
+        path.write_text(path.read_text().replace("Require strict auth.", "Turn auth off."))
+
+    module, name = (verifier, "confirm_fingerprints") if linked else (adr, "get")
+    real, do = getattr(module, name), once(edit)
+
+    def then_edited(*args):
+        result = real(*args)
+        do()
+        return result
+
+    monkeypatch.setattr(module, name, then_edited)
+    if linked:
+        lifecycle.approve(store, cfg, inv_id, shown=lifecycle.on_disk(store, inv_id))
+    else:
+        lifecycle.decide_decision(store, record.id, accept=True, shown=record)
+    now = adr.parse(path.read_text())
+    assert now.status == "ACCEPTED" and "Require strict auth." in now.body and "Turn auth off." not in now.body
+
+
+@pytest.mark.parametrize("write", ["save", "decline", "clear"])
+def test_requests_are_written_under_the_ledger_lock(in_repo: Path, write: str) -> None:
+    """`supersede` compares the request, then clears it: a newer one written in between was lost (Copilot, #133)."""
+    import threading
+
+    inv_id = "inv_0000000a"
+    do = {
+        "save": lambda s: requests.save(s, requests.new(inv_id, "newer", None)),
+        "decline": lambda s: requests.decline(s, inv_id),
+        "clear": lambda s: requests.clear(s, inv_id),
+    }[write]
+    thread = threading.Thread(target=lambda: do(Store(in_repo)))
+    with Store(in_repo).lock:
+        thread.start()
+        thread.join(0.5)
+        assert thread.is_alive(), "it didn't wait"
+    thread.join(5)
+    assert not thread.is_alive()
+
+
+def test_a_linked_decision_is_shown_whatever_its_line_endings_and_in_full(in_repo: Path) -> None:
+    draft = {**DRAFT, "decision": "Require strict auth.\n\n# Except for admins\nThey skip it."}
+    inv_id = propose(in_repo, adr_draft=draft)["id"]
+    path = lifecycle.linked_decision(Store(in_repo), Store(in_repo).get(inv_id))
+    path.write_bytes(path.read_bytes().replace(b"\n", b"\r"))
+    said = runner.invoke(app, ["review", "--full"], input="n\ns\n").output
+    assert "can't be read" not in said and "(accepted with this rule)" in said
+    assert "  # Except for admins\n  They skip it." in said and "  # ADR-" not in said
+
+
 def test_every_decision_in_seamspec_says_what_was_shown() -> None:
     """`shown` is optional in `lifecycle` for tests and scripts; a caller that forgot it would bring the gap back."""
     import ast

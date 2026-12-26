@@ -136,9 +136,10 @@ def _move(src: Path, dst: Path) -> None:
 
 
 @contextlib.contextmanager
-def harness_in_place(store: Store, cfg: Config, inv: Invariant) -> Iterator[Invariant]:
+def harness_in_place(store: Store, cfg: Config, inv: Invariant, code: bytes | None = None) -> Iterator[Invariant]:
     """Temporarily copy a PROPOSED harness to its runner's location, so the runner finds it
-    exactly as it will once approved (used by `verify --proposed` and red-green)."""
+    exactly as it will once approved (used by `verify --proposed` and red-green). `code`: the test as the
+    caller read it, to run that and not what is in the file by now."""
     runner = cfg.runners.get(inv.verification.runner)
     if runner is None:
         raise LifecycleError(f"unknown runner {inv.verification.runner!r}")
@@ -148,7 +149,10 @@ def harness_in_place(store: Store, cfg: Config, inv: Invariant) -> Iterator[Inva
     if dst.exists():
         raise LifecycleError(f"{final_rel} already exists; remove it before verifying {inv.id}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dst)
+    if code is None:
+        shutil.copyfile(src, dst)
+    else:
+        dst.write_bytes(code)
     try:
         yield inv.model_copy(update={"verification": inv.verification.model_copy(update={"harness_path": final_rel})})
     finally:
@@ -366,7 +370,7 @@ def decide_decision(store: Store, adr_id: str, accept: bool, actor: str | None =
             raise LifecycleError(f"{adr_id} belongs to {', '.join(record.invariants)}: it follows their review")
         if shown and shown != record:
             raise LifecycleError(_changed_since(adr_id))
-        adr.set_status(store, adr_id, status)
+        adr.mark(store, record, status)  # the record just compared, not the file read again
     journal.note(store, "decision_accepted" if accept else "decision_rejected", item=adr_id,
                  actor=actor or approver_identity(store), via=via, client=client)  # fmt: skip
     return {"id": adr_id, "status": status}
@@ -376,14 +380,15 @@ def request_supersede(
     store: Store, invariant_id: str, reason: str, replacement_id: str | None = None
 ) -> dict[str, Any]:
     """Ask the human to retire or replace a LOCKED invariant (§11.2). Changes no record."""
-    inv = store.get(invariant_id)
-    if not isinstance(inv, Invariant) or inv.status != InvStatus.LOCKED:
-        raise LifecycleError(f"{invariant_id} is not LOCKED; only locked invariants can be superseded")
     if not reason.strip():
         raise LifecycleError("a reason is required")
-    if replacement_id is not None:
-        _check_replacement(store, invariant_id, replacement_id)
-    requests.save(store, requests.new(invariant_id, reason.strip(), replacement_id))
+    with store.lock:  # the rule may be retired by a person right now
+        inv = store.get(invariant_id)
+        if not isinstance(inv, Invariant) or inv.status != InvStatus.LOCKED:
+            raise LifecycleError(f"{invariant_id} is not LOCKED; only locked invariants can be superseded")
+        if replacement_id is not None:
+            _check_replacement(store, invariant_id, replacement_id)
+        requests.save(store, requests.new(invariant_id, reason.strip(), replacement_id))
     return {"request_id": invariant_id, "status": "pending", "next": "Ask the user to run `seamspec review`."}
 
 
@@ -488,10 +493,13 @@ def approve(
     via: Via = "terminal",
     client: str | None = None,
     shown: Shown | None = None,
+    replaces: Shown | None = None,
 ) -> ApprovalResult:
     """PROPOSED → LOCKED. The caller has shown the human the test's card and checks, and the whole
     test where §15.1 says so (§12.4.3 rule 4), and passes it as `shown`: approval is refused if the record,
     the test file or the linked decision changed since. Every caller in SeamSpec passes it (a test checks this).
+    `replaces`: the locked rule this one is swapped for, as shown with its request. If that changed, also while
+    the test ran, this rule isn't locked, or two rules that contradict each other would be.
 
     Approval writes the runner config fingerprints. If the runner config changed since it was last
     confirmed, the caller must pass `confirm_config`: the fingerprints of exactly the bytes it showed
@@ -525,13 +533,15 @@ def approve(
     final_rel = runner.harness_path(inv.id)
     final = store.root / final_rel
     staged = inv.model_copy(update={"verification": inv.verification.model_copy(update={"harness_path": final_rel})})
+    if replaces:
+        check_shown(store, replaces.invariant.id, replaces)
     with _harness_moved(store, inv, proposed, final) as harness_sha:
         if shown and shown.harness_sha256 != harness_sha:  # before running it: unseen code doesn't run either
             raise ApprovalError(_changed_since(f"{inv_id}: its test file"))
         report = verifier.run(store.root, cfg, [staged], fingerprints=prints)
         if not report.passed:
             raise ApprovalError(f"{inv_id}: its test is not passing, so it can't be approved.\n{_report_text(report)}")
-        locked = _lock(store, cfg, inv, staged, final, harness_sha, decision_sha, prints, actor, via, client)
+        locked = _lock(store, cfg, inv, staged, final, harness_sha, decision_sha, prints, actor, via, client, replaces)
     with contextlib.suppress(OSError):  # tidy the empty per-id folder; kept until now for the way back
         proposed.parent.rmdir()
     return ApprovalResult(locked, report)
@@ -613,6 +623,7 @@ def _lock(
     actor: str | None,
     via: Via,
     client: str | None,
+    replaces: Shown | None,
 ) -> Invariant:
     """Write what an approval records, all or nothing. Every writer of these files holds `store.lock`, so what
     is undone here is only ever this approval's own. The record goes last: writing it is what locks the rule."""
@@ -625,10 +636,14 @@ def _lock(
             raise ApprovalError(f"{inv.id} was changed while its test was running; review it again.")
         if sha256_file(final) != harness_sha:  # else the hash below would lock code that never ran
             raise ApprovalError(f"{inv.id}: its test file was edited while it was running; review it again.")
-        if _sha(linked_decision(store, inv)) != decision_sha:
+        decision = linked_decision(store, inv)
+        text = _bytes(decision) if decision else None  # read once: what is compared is what is accepted
+        if (None if text is None else sha256_bytes(text)) != decision_sha:
             raise ApprovalError(f"{inv.id}: its decision was changed while its test was running; review it again.")
         if verifier.current_fingerprints(store.root, cfg) != prints:
             raise ApprovalError(f"runner config changed while {inv.id}'s test was running; review it again.")
+        if replaces:
+            check_shown(store, replaces.invariant.id, replaces)
         locked = staged.model_copy(
             update={
                 "status": InvStatus.LOCKED,
@@ -641,16 +656,15 @@ def _lock(
             }
         )
         locked = Invariant.model_validate(locked.model_dump())
-        kept = [store.root / verifier.FINGERPRINTS_REL]
-        if inv.adr_id and (decision := adr.path_for(store, inv.adr_id)):
-            kept.append(decision)
-        before = {path: _bytes(path) for path in kept}
+        prints_file = store.root / verifier.FINGERPRINTS_REL
+        before = {prints_file: _bytes(prints_file)}
+        if decision and text is not None:
+            before[decision] = text
         journal_size = journal.size(store)
         try:
             verifier.confirm_fingerprints(store, prints)
-            if locked.adr_id:
-                with contextlib.suppress(KeyError):
-                    adr.set_status(store, locked.adr_id, "ACCEPTED")
+            if decision and text is not None:
+                adr.mark(store, adr.parse(adr.decode(text), decision), "ACCEPTED")
             journal.append(store, staged.id, "PROPOSED", "LOCKED", who, via, client)
             store.save(locked)
         except BaseException as exc:

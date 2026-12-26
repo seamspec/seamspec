@@ -284,6 +284,44 @@ def test_a_red_green_result_is_not_shown_for_another_test(project: Path, monkeyp
     assert "Red-green: not run" in last and "Fails without your change" not in last
 
 
+def test_a_red_green_result_is_dropped_when_the_test_changes_later(project: Path) -> None:
+    """The dialog came back with the new test and the old test's result (Copilot, #133)."""
+    inv_id = propose(project)["id"]
+
+    def change_then_approve(message: str, choices: list[str]) -> ElicitResult:
+        assert "Fails without your change" in message
+        propose(project, code="def test_nothing():\n    assert True\n", replace_id=inv_id)
+        return pick("approve")(message, choices)
+
+    human = Human(pick("redgreen"), pick("run"), change_then_approve, pick("skip"))
+    out = review(human)
+    message, choices = human.shown[3]
+    assert "def test_nothing" in message and "Fails without your change" not in message
+    assert "changed after the dialog was shown" in message
+    assert any(c.startswith("redgreen-") for c in choices)  # the new test can be checked
+    assert out["reviewed"] == [f"{inv_id}: skipped"]
+
+
+@pytest.mark.parametrize("when", ["before the dialog", "before the answer"])
+def test_a_rule_removed_between_two_reads_is_skipped(project: Path, monkeypatch: pytest.MonkeyPatch, when: str) -> None:
+    """The review ended in an error (Copilot, #133)."""
+    gone, other = (propose(project, title=t)["id"] for t in ("Rule a", "Rule b"))
+    path = Store(project).path_for(gone)
+    real, calls = chat_review._still_pending, []
+
+    def then_removed(store: Store, kind: str, item_id: str) -> bool:
+        pending = real(store, kind, item_id)
+        if item_id == gone:
+            calls.append(item_id)
+            if len(calls) == (1 if when == "before the dialog" else 2):
+                path.unlink()
+        return pending
+
+    monkeypatch.setattr(chat_review, "_still_pending", then_removed)
+    answers = [pick("approve"), pick("skip")] if when == "before the answer" else [pick("skip")]
+    assert review(Human(*answers), ids=[gone, other])["reviewed"] == [f"{other}: skipped"]
+
+
 def test_a_changed_supersede_reason_is_shown_again(project: Path) -> None:
     store = Store(project)
     old = propose(project)["id"]
@@ -321,7 +359,7 @@ def test_red_green_asks_before_running_and_needs_trust(project: Path, monkeypatc
     store, cfg = Store(project), load_config(project)
     trust.grant(store, cfg, "Maya")
     ran: list[str] = []
-    monkeypatch.setattr(redgreen, "check", lambda s, c, i: ran.append(i.id) or redgreen.RedGreen("yes", "fake"))
+    monkeypatch.setattr(redgreen, "check", lambda s, c, i, sha: ran.append(i.id) or redgreen.RedGreen("yes", "fake"))
     chat_review._declined.clear()
     human = Human(pick("redgreen"), pick("dont"), pick("skip"))
     review(human)

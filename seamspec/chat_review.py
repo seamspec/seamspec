@@ -276,6 +276,11 @@ def _unchanged(store: Store, cfg: Config, state: dict[str, Any]) -> bool:
 
 def _dialog(store: Store, cfg: Config, state: dict[str, Any]) -> InputRequiredResult:
     disk = _on_disk(store, state)  # read first: a change made while the dialog is put together counts as one
+    now = _digest("", {}, disk)
+    if state.get("rg") is not None and state.get("rg_for") != now:  # it is about the version before this one
+        state["rg"] = None
+        state["note"] = state.get("note") or "This item changed, so its red-green result was dropped. Here it is now."
+    state["rg_for"] = now
     message, schema = _rendered(store, cfg, state)
     state["shown"] = _digest(message, schema, disk)
     state["key"] = f"q{state['n']}"
@@ -314,7 +319,10 @@ def _apply(store: Store, cfg: Config, state: dict[str, Any], answer: object, cli
                    f"it), so nothing was changed for it and the review stopped. {FALLBACK}")  # fmt: skip
     if not _still_pending(store, kind, item_id):
         return _next(state, None)  # decided elsewhere meanwhile: nothing to apply
-    shown = _on_disk(store, state)  # read before the check below, so a change made after it is refused too
+    try:
+        shown = _on_disk(store, state)  # read before the check below, so a change made after it is refused too
+    except KeyError:  # removed since the check above
+        return _next(state, None)
     if not _unchanged(store, cfg, state):
         state["note"] = "This item changed after the dialog was shown, so your answer wasn't applied. Here it is again."
         return None
@@ -367,7 +375,7 @@ def _apply_proposal(store: Store, cfg: Config, state: dict[str, Any], inv_id: st
         state["phase"] = "decide"
         if choice == "run":
             assert shown is not None
-            result = redgreen.check(store, cfg, shown.invariant)
+            result = redgreen.check(store, cfg, shown.invariant, shown.harness_sha256)
             if lifecycle.on_disk(store, inv_id, shown) != shown:  # the result is about the version it ran
                 state["note"] = "The rule or its test changed while it ran, so there is no result. Here it is now."
                 state["rg"] = None
@@ -447,13 +455,18 @@ def step(
         return _finish(store, state, str(stop))
     except lifecycle.LifecycleError as exc:
         _next(state, f"{state['queue'][state['i']][1]}: not changed: {str(exc).splitlines()[0]}")
-    while state["i"] < len(state["queue"]) and not _still_pending(store, *state["queue"][state["i"]]):
-        _next(state, None)  # decided elsewhere meanwhile
-    if state["i"] >= len(state["queue"]):
-        return _finish(store, state)
-    if state["n"] >= MAX_DIALOGS:
-        return _finish(store, state, "Paused after several dialogs: call open_review again to go on.")
-    return _dialog(store, cfg, state)
+    while state["i"] < len(state["queue"]):
+        item = state["queue"][state["i"]]
+        if _still_pending(store, *item):
+            if state["n"] >= MAX_DIALOGS:
+                return _finish(store, state, "Paused after several dialogs: call open_review again to go on.")
+            try:
+                return _dialog(store, cfg, state)
+            except KeyError:
+                if _still_pending(store, *item):
+                    raise
+        _next(state, None)  # decided or removed elsewhere meanwhile
+    return _finish(store, state)
 
 
 def can_show_dialogs(protocol_version: str | None, capabilities: object) -> bool:

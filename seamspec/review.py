@@ -157,7 +157,7 @@ def _show_linked_decision(store: Store, path: Path, full: bool) -> str:
     try:
         data = path.read_bytes()
         sha = sha256_bytes(data)
-        record = adr.parse(data.decode("utf-8").replace("\r\n", "\n"), path)
+        record = adr.parse(adr.decode(data), path)
     except (OSError, UnicodeError, adr.AdrError) as exc:
         typer.echo(_style(f"  ! the decision accepted with this rule can't be read: {exc}", bold=True))
         return sha
@@ -169,9 +169,11 @@ def _show_linked_decision(store: Store, path: Path, full: bool) -> str:
 
 
 def _show_decision_text(record: adr.Adr) -> None:
-    for line in record.body.splitlines():
-        if not line.startswith("# "):
-            typer.echo(f"  {line}" if line else "")
+    lines = record.body.splitlines()
+    if lines and lines[0] == f"# {record.id}: {record.title}":  # SeamSpec's own heading; both are on the card
+        lines = lines[1:]
+    for line in lines:
+        typer.echo(f"  {line}" if line else "")
 
 
 def _gone(item_id: str) -> None:
@@ -531,8 +533,7 @@ def _approve_request(
             tally.skipped.append(old)
             return
         try:
-            lifecycle.check_shown(store, old, shown)  # `supersede` checks too, but only after locking `new`
-            lifecycle.approve(store, cfg, new, shown=rep)
+            lifecycle.approve(store, cfg, new, shown=rep, replaces=shown)
         except lifecycle.LifecycleError as exc:
             typer.echo(f"  the replacement was not approved, so {old} stays locked: {exc}")
             tally.skipped.append(old)
@@ -554,7 +555,7 @@ def _red_green(store: Store, cfg: Config, shown: lifecycle.Shown) -> None:
     """The person agreed to run the test on their screen: another one isn't run, or reported as its result."""
     try:
         lifecycle.check_shown(store, shown.invariant.id, shown)
-        result = redgreen.check(store, cfg, shown.invariant)
+        result = redgreen.check(store, cfg, shown.invariant, shown.harness_sha256)
         lifecycle.check_shown(store, shown.invariant.id, shown)
     except (lifecycle.LifecycleError, RecordError, OSError) as exc:
         typer.echo(f"  no result: {exc}")

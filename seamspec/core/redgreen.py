@@ -33,6 +33,7 @@ from typing import Literal
 
 from . import verifier
 from .config import Config
+from .hashing import sha256_bytes
 from .lifecycle import LifecycleError, harness_in_place
 from .models import Invariant
 from .root import CONFIG_REL
@@ -95,13 +96,21 @@ def _ran_tests(report: verifier.VerifyReport) -> bool:
     return not any(r.could_not_run for r in report.results)
 
 
-def check(store: Store, cfg: Config, inv: Invariant) -> RedGreen:
+def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None = None) -> RedGreen:
+    """`harness_sha256`: of the test the person was shown; another one isn't run. The file is read once, so both
+    runs are of the same test."""
     root = store.root
     prints = verifier.current_fingerprints(root, cfg)
+    try:
+        code = (root / inv.verification.harness_path).read_bytes()
+    except OSError as exc:
+        return RedGreen("n/a", f"couldn't run it here: {exc}")
+    if harness_sha256 is not None and sha256_bytes(code) != harness_sha256:
+        return RedGreen("n/a", "the test changed after it was shown to you, so it wasn't run")
 
     # 1. Working tree: the proposal should pass here.
     try:
-        with harness_in_place(store, cfg, inv) as staged:
+        with harness_in_place(store, cfg, inv, code) as staged:
             now = verifier.run(root, cfg, [staged], fingerprints=prints)
     except (LifecycleError, OSError) as exc:
         return RedGreen("n/a", f"couldn't run it here: {exc}")
@@ -127,7 +136,7 @@ def check(store: Store, cfg: Config, inv: Invariant) -> RedGreen:
         wt_root = wt / prefix.stdout.strip()
         try:
             wt_root.mkdir(parents=True, exist_ok=True)
-            _prepare(root, wt_root, cfg, inv)
+            _prepare(root, wt_root, cfg, inv, code)
         except OSError as exc:  # e.g. symlinks not allowed (Windows), permissions
             return RedGreen("n/a", f"couldn't prepare the HEAD copy: {exc}")
         runner = cfg.runners[inv.verification.runner]
@@ -183,7 +192,7 @@ def _cut(text: str) -> str:
     return text if len(text) <= ON_HEAD_MAX else text[: ON_HEAD_MAX - 1].rstrip() + "…"
 
 
-def _prepare(root: Path, wt_root: Path, cfg: Config, inv: Invariant) -> None:
+def _prepare(root: Path, wt_root: Path, cfg: Config, inv: Invariant, code: bytes) -> None:
     """Give the HEAD worktree today's SeamSpec settings, the proposed test and the project's envs."""
     files = [CONFIG_REL.as_posix(), *(rel for r in cfg.runners.values() for rel in r.config_files)]
     for rel in files:
@@ -195,7 +204,7 @@ def _prepare(root: Path, wt_root: Path, cfg: Config, inv: Invariant) -> None:
     runner = cfg.runners[inv.verification.runner]
     dst = wt_root / runner.harness_path(inv.id)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(root / inv.verification.harness_path, dst)
+    dst.write_bytes(code)
     for name in LINKED:
         src = root / name
         if src.exists() and not (wt_root / name).exists():

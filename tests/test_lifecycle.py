@@ -352,7 +352,7 @@ def test_an_approval_that_cannot_be_written_changes_nothing(
         raise OSError("No space left on device")
 
     with monkeypatch.context() as m:
-        target = {"save": (Store, "save"), "decision": (adr, "set_status"), "journal": (journal, "append")}
+        target = {"save": (Store, "save"), "decision": (adr, "mark"), "journal": (journal, "append")}
         m.setattr(*target[broken], full)
         with pytest.raises(lifecycle.ApprovalError, match="was not approved: No space"):
             lifecycle.approve(Store(py_repo), load_config(py_repo), inv_id, confirm_config=shown(py_repo))
