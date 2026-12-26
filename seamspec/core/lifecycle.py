@@ -712,7 +712,10 @@ def _decision_follows(store: Store, inv: Invariant, status: adr.AdrStatus) -> di
     except KeyError:
         return {}
     except (adr.AdrError, OSError) as exc:
-        return {"decision_problem": f"its decision {inv.adr_id} wasn't marked {status}: {exc}"}
+        return {
+            "decision_problem": f"its decision {inv.adr_id} wasn't marked {status} ({exc}). Repair the file and set "
+            f"`status: {status}` in it by hand"
+        }
     return {}
 
 

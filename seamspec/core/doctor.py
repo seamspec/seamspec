@@ -394,7 +394,8 @@ def run(root: Path, ci: bool = False, base_ref: str | None = None) -> DoctorRepo
     _ledger_checks(root, cfg, records, report)
     report.checks.append("decisions")
     for problem in adr.load(Store(root))[1]:  # a warning: a decision enforces nothing (ADR-20261225-b4e7)
-        report.add("warning", "decisions", f"{problem}. Repair the file, or restore it from git")
+        report.add("warning", "decisions", f"{problem}. Repair the file, or restore it from git. If its rule was "
+                   "rejected or retired meanwhile, set the decision's `status` to match")  # fmt: skip
     if ci:
         ref = base_ref or default_base()
         base = _forward_only(root, ref, records, report)

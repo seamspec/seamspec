@@ -22,9 +22,12 @@ A damaged *rule* record still stops these commands (§19.4): a rule that can't b
 1. **`adr.load(store)`** returns the decisions that can be read and one line per file that can't (its path in the project and the reason: permissions, encoding, conflict markers, broken frontmatter). `adr.get` raises `AdrError` for all of these.
 2. **Whatever lists decisions names the damaged file**, so nothing goes missing silently: `status` (`unreadable_decisions` in `--json`), `review`, `get_constraints` and the reviewer's material (`unreadable_decisions`, only when there are any), and the `seamspec://adrs` resource.
 3. **`doctor` warns about it**, with `--ci` too. A warning, not an error: nothing is unenforced, and upgrading SeamSpec shouldn't turn a green CI red over it.
-4. **Rejecting or retiring a rule succeeds** and says that its decision wasn't marked. Approving a rule with a damaged linked decision is still refused (ADR-20261223-119f), since approving accepts that decision.
+4. **Rejecting or retiring a rule succeeds** and says that its decision wasn't marked, and which status to set by hand once the file is repaired; `doctor` repeats that step. Approving a rule with a damaged linked decision is still refused (ADR-20261223-119f), since approving accepts that decision.
 
-`scopes` and `invariants` must be lists of strings; anything else is a damaged file. A bare string was read as a list of its letters.
+What counts as damaged, besides a file that can't be opened or parsed:
+
+- **An unresolved merge conflict anywhere in the file**, its text included: a line starting with `<<<<<<< ` or `>>>>>>> `. A decision proposed with such a line in its text gets it indented, so it isn't taken for a conflict.
+- **`scopes` or `invariants` that isn't a list of strings on one line.** A bare string was read as a list of its letters, and `false`, `null`, a blank value or a YAML list over several lines as none, which would let a decision linked to a rule be accepted on its own. Leaving the key out still means none. A comment after the value is fine.
 
 ## Enforced Invariants
 

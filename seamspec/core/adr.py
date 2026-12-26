@@ -1,7 +1,7 @@
 """Architecture Decision Records: Markdown with a small frontmatter block (SPEC §10.3).
 
 Frontmatter values are written as JSON (valid YAML flow style), so no YAML library is needed:
-`scopes: ["src/queue/**"]`, `supersedes: null`. Trailing `# comments` on unquoted values are ignored,
+`scopes: ["src/queue/**"]`, `supersedes: null`. Trailing ` # comments` are ignored,
 so hand-written ADRs in the same format (e.g. docs/adr/) parse too.
 """
 
@@ -20,6 +20,8 @@ from .store import Store, atomic_write
 
 AdrStatus = Literal["PROPOSED", "ACCEPTED", "SUPERSEDED", "REJECTED"]
 ADR_ID_RE = re.compile(r"^ADR-[0-9]{8}-[a-f0-9]{4}$")
+# What git leaves in a file with an unresolved merge. Not `=======`: it also underlines a Markdown heading.
+CONFLICT = re.compile(r"^(<{7}|>{7}) ", re.MULTILINE)
 FIELDS = ("id", "title", "status", "date", "scopes", "invariants", "supersedes", "superseded_by")
 
 
@@ -80,15 +82,20 @@ def _render(adr: Adr) -> str:
 
 def _parse_value(raw: str):
     raw = raw.strip()
-    if raw[:1] in ('"', "[", "{") or raw in ("null", "true", "false"):
+    if raw.startswith(('"', "[", "{", "null", "true", "false")):
         try:
-            return json.loads(raw)
+            value, end = json.JSONDecoder().raw_decode(raw)
         except ValueError:
             pass
+        else:
+            if re.match(r"\s*$|\s+#", raw[end:]):  # nothing after it, or a comment
+                return value
     return raw.split(" #", 1)[0].strip()
 
 
 def parse(text: str, path: Path | None = None) -> Adr:
+    if CONFLICT.search(text):
+        raise AdrError(f"{path}: unresolved merge conflict")
     if not text.startswith("---\n"):
         raise AdrError(f"{path}: missing frontmatter")
     try:
@@ -108,16 +115,16 @@ def parse(text: str, path: Path | None = None) -> Adr:
     if meta["status"] not in ("PROPOSED", "ACCEPTED", "SUPERSEDED", "REJECTED"):
         raise AdrError(f"{path}: bad status {meta['status']!r}")
     for key in ("scopes", "invariants"):
-        value = meta.get(key) or []
+        value = meta.setdefault(key, [])  # left out: none. Anything else is never taken for "none"
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-            raise AdrError(f"{path}: {key} must be a list of strings")
+            raise AdrError(f'{path}: {key} must be a list of strings on one line, like ["a", "b"] or []')
     return Adr(
         id=str(meta["id"]),
         title=str(meta["title"]),
         status=meta["status"],
         date=str(meta["date"]),
-        scopes=list(meta.get("scopes") or []),
-        invariants=list(meta.get("invariants") or []),
+        scopes=meta["scopes"],
+        invariants=meta["invariants"],
         supersedes=meta.get("supersedes") or None,
         superseded_by=meta.get("superseded_by") or None,
         body=body.strip(),
@@ -200,7 +207,7 @@ def create(
         date=(today or date.today()).isoformat(),
         scopes=scopes,
         invariants=[i for i, _ in (invariants or [])],
-        body=body,
+        body=CONFLICT.sub(r"    \g<0>", body),  # quoted in the text: indented, so it isn't taken for a real one
         path=_folder(store) / f"{adr_id}-{slugify(title)}.md",
     )
     assert adr.path is not None

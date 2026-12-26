@@ -706,7 +706,7 @@ Use exponential backoff with full jitter, base 100ms, capped at 30s.
 * Queue consumers must tolerate delayed redelivery.
 ```
 
-ADRs are created as `PROPOSED` alongside their invariants and become `ACCEPTED` when the invariant is approved. An ADR may exist without invariants (`propose_decision`) for decisions that are not mechanically testable. A file that can't be read (conflict markers, encoding, permissions) stops no command: it is named wherever decisions are listed, and `doctor` warns (ADR-20261225-b4e7).
+ADRs are created as `PROPOSED` alongside their invariants and become `ACCEPTED` when the invariant is approved. An ADR may exist without invariants (`propose_decision`) for decisions that are not mechanically testable. `scopes` and `invariants` are lists of strings on one line, or left out. A file that can't be read (conflict markers, also in its text, encoding, permissions, broken frontmatter) stops no command: it is named wherever decisions are listed, and `doctor` warns (ADR-20261225-b4e7).
 
 ---
 

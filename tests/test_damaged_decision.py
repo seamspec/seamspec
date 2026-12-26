@@ -30,6 +30,8 @@ def damage(path: Path, how: str) -> None:
         path.chmod(0)
     elif how == "conflict markers":
         path.write_text("<<<<<<< HEAD\n" + path.read_text())
+    elif how == "a conflict in the text":
+        path.write_text(path.read_text() + "<<<<<<< HEAD\nKeep it.\n=======\nDrop it.\n>>>>>>> other\n")
     elif how == "not UTF-8":
         path.write_bytes(path.read_bytes() + b"caf\xe9\n")
     else:
@@ -37,7 +39,7 @@ def damage(path: Path, how: str) -> None:
         path.write_text("\n".join(lines) + "\n")
 
 
-@pytest.fixture(params=["conflict markers", "not UTF-8", "no permission", "true"])
+@pytest.fixture(params=["conflict markers", "a conflict in the text", "not UTF-8", "no permission", "true"])
 def damaged(request: pytest.FixtureRequest, git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     """A project with one good and one damaged decision; yields the damaged file's path in the project."""
     if request.param == "no permission" and NO_PERMISSIONS:
@@ -116,8 +118,48 @@ def test_a_rule_is_retired_or_rejected_although_its_decision_is_damaged(
     status = InvStatus.SUPERSEDED if retire else InvStatus.REJECTED
     assert said.exit_code == 0, said.output
     assert store.get(out["id"]).status == status
-    assert f"its decision {out['adr_id']} wasn't marked {status.value}: " in said.output
+    assert f"its decision {out['adr_id']} wasn't marked {status.value} (" in said.output
+    assert f"set `status: {status.value}` in it by hand" in said.output
     assert len(store.load_all("de")) == (0 if retire else 1)
+
+
+@pytest.mark.parametrize("key", ["scopes", "invariants"])
+@pytest.mark.parametrize("value", ["", "null", "false", "{}", '""', '"src/**"', "src/**", "[1]", "\n  - src/**"])
+def test_only_a_list_of_strings_is_a_list(key: str, value: str) -> None:
+    """`false` or a YAML list over several lines was read as "none", so a decision linked to a rule could be
+    accepted on its own (Copilot, #134)."""
+    head = "id: ADR-20261225-aaaa\ntitle: T\nstatus: PROPOSED\ndate: 2026-12-25"
+    assert adr.parse(f"---\n{head}\n---\nbody\n").invariants == []  # the key left out
+    with pytest.raises(adr.AdrError, match=f"{key} must be a list of strings"):
+        adr.parse(f"---\n{head}\n{key}: {value}\n---\nbody\n")
+
+
+def test_a_comment_after_a_value_is_not_damage() -> None:
+    record = adr.parse(
+        '---\nid: ADR-20261225-aaaa  # ours\ntitle: "Use #1" # the queue\nstatus: PROPOSED # yet\ndate: 2026-12-25\n'
+        'scopes: ["src/#a/**", "b"] # service files\ninvariants: []   # none\nsupersedes: null # new\n---\nbody\n'
+    )
+    assert (record.title, record.scopes, record.invariants) == ("Use #1", ["src/#a/**", "b"], [])
+    assert record.supersedes is None and record.id == "ADR-20261225-aaaa"
+
+
+def test_a_decision_may_quote_conflict_markers(git_repo: Path) -> None:
+    store = Store(git_repo)
+    text = "Refuse files with:\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other"
+    adr.create(store, "Conflicts", "c", text, [], scopes=["src/**"])
+    records, problems = adr.load(store)
+    assert not problems and "    <<<<<<< HEAD\na\n=======\nb\n    >>>>>>> other" in records[0].body
+
+
+def test_a_rule_whose_decision_has_a_conflict_in_its_text_is_not_approved(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE", "1")
+    store, out = Store(git_repo), propose(git_repo, adr_draft=DRAFT)
+    damage(adr.path_for(store, out["adr_id"]), "a conflict in the text")
+    with pytest.raises(lifecycle.ApprovalError, match="unresolved merge conflict"):
+        lifecycle.approve(store, load_config(git_repo), out["id"])
+    assert store.get(out["id"]).status == InvStatus.PROPOSED
 
 
 def test_a_project_without_damage_gets_no_extra_keys(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
