@@ -221,6 +221,69 @@ def test_an_answer_never_applies_to_content_changed_after_the_dialog(project: Pa
     assert out["reviewed"] == [f"{inv_id}: approved (LOCKED)"]  # only after the second, current dialog
 
 
+def test_a_change_right_after_the_dialog_check_is_not_approved(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The check that the dialog is still current and the approval are two reads of the same files."""
+    inv_id = propose(project)["id"]
+    harness = project / inv(project, inv_id).verification.harness_path
+    real = chat_review._unchanged
+
+    def then_changed(*args) -> bool:
+        same = real(*args)
+        harness.write_text(harness.read_text() + "\n\ndef test_more():\n    assert True\n")
+        return same
+
+    monkeypatch.setattr(chat_review, "_unchanged", then_changed)
+    out = review(Human(pick("approve")))
+    assert "changed after it was shown to you" in out["reviewed"][0]
+    assert inv(project, inv_id).status == InvStatus.PROPOSED and "test_more" in harness.read_text()
+
+
+@pytest.mark.parametrize("change", ["tags", "origin", "decision added", "decision edited"])
+def test_a_change_the_dialog_does_not_show_is_still_a_change(project: Path, change: str) -> None:
+    """The check compared the dialog's text, which leaves out tags and cuts a long origin (Gemini, R17-F03)."""
+    draft = {"context": "Security.", "decision": "Require strict auth.", "consequences": ["Safe"]}
+    fields = {"origin_text": "A" * 620 + " as agreed"}
+    inv_id = propose(project, **fields, **({"adr_draft": draft} if change == "decision edited" else {}))["id"]
+    changed = {
+        "tags": {"scope_tags": ["waived"]},
+        "origin": {"origin_text": "A" * 620 + " something else"},
+        "decision added": {"adr_draft": draft},
+    }
+
+    def change_then_approve(message: str, choices: list[str]) -> ElicitResult:
+        if change == "decision edited":
+            path = lifecycle.linked_decision(Store(project), inv(project, inv_id))
+            path.write_text(path.read_text().replace("strict auth", "no auth"))
+        else:
+            propose(project, replace_id=inv_id, **{**fields, **changed[change]})
+        return pick("approve")(message, choices)
+
+    human = Human(change_then_approve, pick("skip"))
+    out = review(human)
+    assert "changed after the dialog was shown" in human.shown[1][0], human.shown
+    assert out["reviewed"] == [f"{inv_id}: skipped"] and inv(project, inv_id).status == InvStatus.PROPOSED
+    if change.startswith("decision"):
+        assert "Decision accepted with this rule (.seamspec/adrs/ADR-" in human.shown[1][0]
+        assert f"Require {'no' if change == 'decision edited' else 'strict'} auth." in human.shown[1][0]
+
+
+def test_a_red_green_result_is_not_shown_for_another_test(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inv_id = propose(project)["id"]
+    real = chat_review.redgreen.check
+
+    def check(*args):
+        result = real(*args)
+        propose(project, code="def test_nothing():\n    assert True\n", replace_id=inv_id)
+        return result
+
+    monkeypatch.setattr(chat_review.redgreen, "check", check)
+    human = Human(pick("redgreen"), pick("run"), pick("skip"))
+    review(human)
+    last = human.shown[2][0]
+    assert "changed while it ran, so there is no result" in last and "def test_nothing" in last
+    assert "Red-green: not run" in last and "Fails without your change" not in last
+
+
 def test_a_changed_supersede_reason_is_shown_again(project: Path) -> None:
     store = Store(project)
     old = propose(project)["id"]

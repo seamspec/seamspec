@@ -7,6 +7,8 @@ each with its card, its checks and an optional red-green check (§11.4) → prop
 
 from __future__ import annotations
 
+import dataclasses
+import io
 import json
 import os
 import sys
@@ -20,7 +22,7 @@ from .core import adr, lifecycle, redgreen, requests, testview, verifier
 from .core.config import Config
 from .core.hashing import sha256_bytes
 from .core.models import DeadEnd, Invariant, InvStatus, utcnow
-from .core.store import Store, atomic_write
+from .core.store import RecordError, Store, atomic_write
 
 STATE = "review.json"
 
@@ -84,14 +86,16 @@ def divider(label: str) -> None:
     typer.echo(_style(label, bold=True))
 
 
-def show_invariant(store: Store, inv: Invariant, position: str | None = None, full: bool = False) -> None:
+def show_invariant(store: Store, inv: Invariant, position: str | None = None, full: bool = False) -> lifecycle.Shown:
     """A rule for the reviewer: a card, then what its test checks (SPEC §15.1, ADR-20261011-8013,
     ADR-20261208-5b2e). Everything comes from the record or is read out of the test file; nothing the
     agent wrote *about* its test is shown. The test itself is named with its path, not printed, unless
     `full` (`--full`) or `TestView.whole` says the card isn't enough (no checks were recognized, a
     Python file couldn't be parsed, or it uses network or other-program modules other than by a
     direct call): then it is shown in full, with the reason (§12.4.3 rule 4). A test that only
-    calls them directly gets those lines on its card instead (ADR-20261208-e4a1)."""
+    calls them directly gets those lines on its card instead (ADR-20261208-e4a1).
+
+    Returns what was shown, for `lifecycle.approve` / `supersede` to check the answer against."""
     divider(f"{position or f'Rule [{inv.status.value}]'} · {inv.id}")
     typer.echo(f"  Title:  {inv.title}")
     if inv.critical:  # ADR-20261013-c1a9
@@ -103,13 +107,19 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None, fu
     typer.echo(f"  Why:    {inv.origin.type}: {cut(inv.origin.text)}")
     for old_id, title, note in replaces(store, inv):
         typer.echo(f"  Replaces: {old_id} · {title} ({note})")
+    card = lifecycle.Shown(inv, None)
+    if (decision := lifecycle.linked_decision(store, inv)) is not None:
+        card = dataclasses.replace(card, decision_sha256=_show_linked_decision(store, decision, full))
     harness = store.root / inv.verification.harness_path
     where = f"{inv.verification.harness_path} (runner: {inv.verification.runner})"
     if not harness.is_file():
         typer.echo(f"  Test:   {where}")
         typer.echo(_style("  ! the test file is missing", bold=True))
-        return
-    view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.runner)
+        return card
+    data = harness.read_bytes()  # read once: the card and the hash are of the same bytes
+    card = dataclasses.replace(card, harness_sha256=sha256_bytes(data))
+    code = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()  # line endings as `read_text` gives them
+    view = testview.analyze(code, inv.verification.runner)
     typer.echo(f"  Test:   {view.facts()} (runner: {inv.verification.runner})")
     typer.echo(f"          For entire test script refer to: {inv.verification.harness_path}")
     for warning in view.warnings:
@@ -129,7 +139,7 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None, fu
         if more := len(view.outside_lines) - len(shown):
             typer.echo(f"    … and {more} more line(s) that use it: see the file, or --full")
     if not full and not view.whole:
-        return
+        return card
     why = "" if full else f", shown because {view.whole}"
     typer.echo(f"\n  The full test (check lines are marked >{why}):")
     marked = view.check_lines
@@ -138,6 +148,44 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None, fu
             typer.echo(_style(f"    {number:>4} > {line}", bold=True))
         else:
             typer.echo(_style(f"    {number:>4} | {line}", dim=True))
+    return card
+
+
+def _show_linked_decision(store: Store, path: Path, full: bool) -> str:
+    """Approving the rule accepts this decision too, so it is on the rule's card. Returns the hash of what was read."""
+    sha = lifecycle.UNREADABLE
+    try:
+        data = path.read_bytes()
+        sha = sha256_bytes(data)
+        record = adr.parse(data.decode("utf-8").replace("\r\n", "\n"), path)
+    except (OSError, UnicodeError, adr.AdrError) as exc:
+        typer.echo(_style(f"  ! the decision accepted with this rule can't be read: {exc}", bold=True))
+        return sha
+    typer.echo(f"  Decision: {record.id} · {record.title} (accepted with this rule)")
+    typer.echo(f"          For the entire decision refer to: {_rel(store, path)}")
+    if full:
+        _show_decision_text(record)
+    return sha
+
+
+def _show_decision_text(record: adr.Adr) -> None:
+    for line in record.body.splitlines():
+        if not line.startswith("# "):
+            typer.echo(f"  {line}" if line else "")
+
+
+def _gone(item_id: str) -> None:
+    typer.echo(f"\n  {item_id} no longer waits for you: it was decided or removed after this review started.")
+
+
+def _still(store: Store, inv_id: str, status: InvStatus) -> Invariant | None:
+    """The rule as it is now, if it still has `status`. An item is read right before it is shown: the review
+    may have been open for a while, and the agent can improve an item the person hasn't reached yet."""
+    try:
+        inv = store.get(inv_id)
+    except KeyError:
+        return None
+    return inv if isinstance(inv, Invariant) and inv.status == status else None
 
 
 def replaces(store: Store, inv: Invariant) -> list[tuple[str, str, str]]:
@@ -321,16 +369,26 @@ def _review_decisions(store: Store, decisions: list[adr.Adr], tally: Tally, full
     one records the decision; it enforces nothing."""
     if decisions:
         typer.echo("\n== Proposed decisions (no test of their own: accepting records them, it enforces nothing)")
-    for n, record in enumerate(decisions, 1):
+    for n, queued in enumerate(decisions, 1):
+        try:
+            record = adr.get(store, queued.id)  # as it is now, see `_still`
+        except KeyError:
+            _gone(queued.id)
+            continue
+        except (adr.AdrError, UnicodeError) as exc:
+            typer.echo(f"\n  {queued.id} can't be read, so it isn't shown: {exc}")
+            tally.skipped.append(queued.id)
+            continue
+        if record.status != "PROPOSED" or record.invariants:
+            _gone(queued.id)
+            continue
         divider(f"Proposed decision {n} of {len(decisions)} · {record.id}")
         typer.echo(f"  Title:  {record.title}")
         typer.echo(f"  Where:  {', '.join(record.scopes) or '(not given)'}")
         if record.path is not None:
             typer.echo(f"  For the entire decision refer to: {_rel(store, record.path)}")
         if full or record.path is None:
-            for line in record.body.splitlines():
-                if not line.startswith("# "):
-                    typer.echo(f"  {line}" if line else "")
+            _show_decision_text(record)
         left = len(decisions) - n + 1
         if left > 1:  # a long plan can leave a pile of them (hands-on test, ADR-20261014-8a57)
             key = _choice(f"[a]ccept  [r]eject  [x] reject this and the {left - 1} after it  [s]kip  [q]uit",
@@ -348,12 +406,23 @@ def _review_decisions(store: Store, decisions: list[adr.Adr], tally: Tally, full
             if not typer.confirm(f"  Reject all {len(rest)}?", default=False):
                 tally.skipped.append(record.id)
                 continue
+            done = len(tally.rejected)
             for other in rest:
-                lifecycle.decide_decision(store, other.id, accept=False)
+                try:
+                    lifecycle.decide_decision(store, other.id, accept=False)
+                except (lifecycle.LifecycleError, adr.AdrError, KeyError) as exc:
+                    typer.echo(f"  {other.id} not rejected: {exc}")
+                    tally.skipped.append(other.id)
+                    continue
                 tally.rejected.append(other.id)
-            typer.echo(f"  REJECTED {len(rest)} decisions")
+            typer.echo(f"  REJECTED {len(tally.rejected) - done} decisions")
             return
-        lifecycle.decide_decision(store, record.id, accept=key == "a")
+        try:
+            lifecycle.decide_decision(store, record.id, accept=key == "a", shown=record if key == "a" else None)
+        except (lifecycle.LifecycleError, adr.AdrError, KeyError) as exc:
+            typer.echo(f"  not {'accepted' if key == 'a' else 'rejected'}: {exc}")
+            tally.skipped.append(record.id)
+            continue
         (tally.approved if key == "a" else tally.rejected).append(record.id)
         typer.echo(f"  {'ACCEPTED' if key == 'a' else 'REJECTED'} {record.id}")
 
@@ -399,20 +468,25 @@ def _review_requests(
     point never leaves the behavior without a rule."""
     if reqs:
         typer.echo("\n== Supersede requests (a locked rule would stop running)")
-    for n, req in enumerate(reqs, 1):
-        inv = store.get(req.invariant_id)
-        assert isinstance(inv, Invariant)
+    for n, queued in enumerate(reqs, 1):
+        req = requests.get(store, queued.invariant_id)
+        inv = _still(store, queued.invariant_id, InvStatus.LOCKED)
+        if req is None or inv is None:
+            _gone(f"The request to retire {queued.invariant_id}")
+            continue
         where = f"Supersede request {n} of {len(reqs)}"
         rep = _replacement(store, req)
         swap = rep is not None and rep.status == InvStatus.PROPOSED
-        show_invariant(store, inv, f"{where}: the rule that would stop running", full)
+        shown = show_invariant(store, inv, f"{where}: the rule that would stop running", full)
+        shown = dataclasses.replace(shown, request=req)
+        shown_rep: lifecycle.Shown | None = None
         typer.echo(f"\n  Requested: {req.reason} ({req.requested_at})")
         if swap:
             assert rep is not None
-            show_invariant(store, rep, f"{where}: its replacement", full)
+            shown_rep = show_invariant(store, rep, f"{where}: its replacement", full)
             typer.echo("")
             if typer.confirm("Run the replacement now to check it fails without your change?", default=True):
-                _show_red_green(redgreen.check(store, cfg, rep))
+                _red_green(store, cfg, shown_rep)
             typer.echo(f"  One decision: approving locks {rep.id} and then retires {inv.id}.")
             keys, prompt = "adsq", "[a]pprove the replacement and retire the old rule  [d]ecline  [s]kip  [q]uit"
         elif rep is not None and rep.status == InvStatus.LOCKED:
@@ -431,7 +505,7 @@ def _review_requests(
 
         key = _choice(prompt, keys, "s")
         if key == "a":
-            _approve_request(store, cfg, req, rep if swap else None, config_ok, tally)
+            _approve_request(store, cfg, shown, shown_rep, config_ok, tally)
         elif key == "d":
             requests.decline(store, req.invariant_id)  # the agent is told the rule stays (ADR-20261024-6f0c)
             tally.declined.append(req.invariant_id)
@@ -445,34 +519,46 @@ def _review_requests(
 
 
 def _approve_request(
-    store: Store, cfg: Config, req: requests.SupersedeRequest, rep: Invariant | None, config_ok: bool, tally: Tally
+    store: Store, cfg: Config, shown: lifecycle.Shown, rep: lifecycle.Shown | None, config_ok: bool, tally: Tally
 ) -> None:
-    """`rep`: the proposed replacement to lock first, or None when there is nothing to lock."""
+    """`shown`: the rule to retire and the request, as shown. `rep`: the proposed replacement to lock first, as
+    shown, or None when there is nothing to lock."""
+    old = shown.invariant.id
     if rep is not None:
+        new = rep.invariant.id
         if not config_ok:
             typer.echo("  can't approve while runner config changes are unconfirmed; nothing changed, skipped.")
-            tally.skipped.append(req.invariant_id)
+            tally.skipped.append(old)
             return
         try:
-            lifecycle.approve(store, cfg, rep.id)
+            lifecycle.check_shown(store, old, shown)  # `supersede` checks too, but only after locking `new`
+            lifecycle.approve(store, cfg, new, shown=rep)
         except lifecycle.LifecycleError as exc:
-            typer.echo(f"  the replacement was not approved, so {req.invariant_id} stays locked: {exc}")
-            tally.skipped.append(req.invariant_id)
+            typer.echo(f"  the replacement was not approved, so {old} stays locked: {exc}")
+            tally.skipped.append(old)
             return
-        tally.approved.append(rep.id)
-        typer.echo(f"  LOCKED {rep.id}")
+        tally.approved.append(new)
+        typer.echo(f"  LOCKED {new}")
     try:
-        out = lifecycle.supersede(store, cfg, req.invariant_id)
+        out = lifecycle.supersede(store, cfg, old, shown=shown)
     except lifecycle.LifecycleError as exc:
-        typer.echo(f"  {req.invariant_id} was not retired and stays locked: {exc}")
-        tally.skipped.append(req.invariant_id)
+        typer.echo(f"  {old} was not retired and stays locked: {exc}")
+        tally.skipped.append(old)
         return
-    tally.superseded.append(req.invariant_id)
+    tally.superseded.append(old)
     by = f" (replaced by {out['superseded_by']})" if out["superseded_by"] else " (no replacement)"
-    typer.echo(f"  SUPERSEDED {req.invariant_id}{by}")
+    typer.echo(f"  SUPERSEDED {old}{by}")
 
 
-def _show_red_green(result: redgreen.RedGreen) -> None:
+def _red_green(store: Store, cfg: Config, shown: lifecycle.Shown) -> None:
+    """The person agreed to run the test on their screen: another one isn't run, or reported as its result."""
+    try:
+        lifecycle.check_shown(store, shown.invariant.id, shown)
+        result = redgreen.check(store, cfg, shown.invariant)
+        lifecycle.check_shown(store, shown.invariant.id, shown)
+    except (lifecycle.LifecycleError, RecordError, OSError) as exc:
+        typer.echo(f"  no result: {exc}")
+        return
     typer.echo(_style("  " + result.line(), bold=True))
     if result.hint():
         typer.echo(f"  {result.hint()}")
@@ -483,11 +569,15 @@ def _review_proposals(
 ) -> None:
     if proposals:
         typer.echo("\n== Proposed rules")
-    for n, inv in enumerate(proposals, 1):
-        show_invariant(store, inv, f"Proposed rule {n} of {len(proposals)}", full)
+    for n, queued in enumerate(proposals, 1):
+        inv = _still(store, queued.id, InvStatus.PROPOSED)
+        if inv is None:
+            _gone(queued.id)
+            continue
+        shown = show_invariant(store, inv, f"Proposed rule {n} of {len(proposals)}", full)
         typer.echo("")
         if typer.confirm("Run it now to check it fails without your change?", default=True):
-            _show_red_green(redgreen.check(store, cfg, inv))
+            _red_green(store, cfg, shown)
         key = _choice("[a]pprove  [r]eject  [s]kip  [q]uit", "arsq", "s")
         if key == "a":
             if not config_ok:
@@ -495,7 +585,7 @@ def _review_proposals(
                 tally.skipped.append(inv.id)
                 continue
             try:
-                lifecycle.approve(store, cfg, inv.id)
+                lifecycle.approve(store, cfg, inv.id, shown=shown)
                 tally.approved.append(inv.id)
                 typer.echo(f"  LOCKED {inv.id}")
             except lifecycle.LifecycleError as exc:

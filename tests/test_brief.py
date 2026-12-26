@@ -68,6 +68,15 @@ def test_material_runs_nothing_and_changes_nothing(
     assert snapshot(git_repo) == before  # no record, request or review state changed
 
 
+def test_the_decision_accepted_with_a_rule_is_part_of_the_material(git_repo: Path, human: None) -> None:
+    draft = {"context": "Outages.", "decision": "Use capped backoff.", "consequences": ["Bounded waits"]}
+    propose(git_repo, adr_draft=draft)
+    propose(git_repo, title="No decision")
+    by_title = {i["title"]: i for i in brief.material(Store(git_repo))["items"]}
+    assert "Use capped backoff." in by_title["Retry delay is capped"]["decision_accepted_with_it"]
+    assert "decision_accepted_with_it" not in by_title["No decision"]
+
+
 def test_ids_filter_and_bounded_diff(git_repo: Path, human: None, monkeypatch: pytest.MonkeyPatch) -> None:
     store = Store(git_repo)
     first = propose(git_repo)["id"]
