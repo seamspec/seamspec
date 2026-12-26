@@ -664,7 +664,7 @@ def _lock(
         try:
             verifier.confirm_fingerprints(store, prints)
             if decision and text is not None:
-                adr.mark(store, adr.parse(adr.decode(text), decision), "ACCEPTED")
+                adr.mark(store, adr.read(store, decision, text), "ACCEPTED")
             journal.append(store, staged.id, "PROPOSED", "LOCKED", who, via, client)
             store.save(locked)
         except BaseException as exc:
