@@ -7,6 +7,7 @@ so hand-written ADRs in the same format (e.g. docs/adr/) parse too.
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import secrets
@@ -121,6 +122,11 @@ def parse(text: str, path: Path | None = None) -> Adr:
     )
 
 
+def decode(data: bytes) -> str:
+    """The text as `read_text` gives it: UTF-8, with any kind of line ending as a newline."""
+    return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
+
+
 def load_all(store: Store) -> list[Adr]:
     folder = _folder(store)
     if not folder.is_dir():
@@ -178,10 +184,17 @@ def create(
 def set_status(store: Store, adr_id: str, status: AdrStatus, superseded_by: str | None = None) -> Adr:
     with store.lock:
         adr = get(store, adr_id)
-        adr.status = status
         if superseded_by is not None:
             adr.superseded_by = superseded_by
-        assert adr.path is not None
+        return mark(store, adr, status)
+
+
+def mark(store: Store, adr: Adr, status: AdrStatus) -> Adr:
+    """Write this very record with its new status. A caller that checked a record passes it here, so the file
+    isn't read a second time: it could have changed in between."""
+    assert adr.path is not None
+    with store.lock:
+        adr.status = status
         atomic_write(adr.path, _render(adr))
     return adr
 

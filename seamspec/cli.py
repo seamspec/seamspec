@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import subprocess
@@ -897,21 +898,19 @@ def approve(
     test), then runs it."""
     _human_only()
     _root_dir, cfg, store = _open()
-    inv = _get_invariant(store, inv_id)
-    _show_invariant(store, inv, full=full)
+    shown = _show_invariant(store, _get_invariant(store, inv_id), full=full)
     if not review_mod.identity_ok(store):
         raise _fail("not approved: set the address, then run `seamspec approve` again", code=1)
     confirm_config: dict[str, str] | None = None
     if verifier.check_fingerprints(store.root, cfg):
         typer.echo("Runner config changed since it was last confirmed (approving also confirms it):")
-        shown = review_mod.show_config_changes(store, cfg)
+        confirm_config = review_mod.show_config_changes(store, cfg)
         if not typer.confirm("Confirm these runner config changes too?", default=False):
             raise _fail("not approved: runner config changes not confirmed (see `seamspec review`)")
-        confirm_config = shown
     if not typer.confirm(f"Run this test and lock {inv_id}?", default=False):
         raise _fail("not approved", code=1)
     try:
-        result = lifecycle.approve(store, cfg, inv_id, confirm_config=confirm_config)
+        result = lifecycle.approve(store, cfg, inv_id, confirm_config=confirm_config, shown=shown)
     except lifecycle.LifecycleError as exc:
         raise _fail(str(exc)) from None
     typer.echo(f"LOCKED {inv_id} (test: {result.invariant.verification.harness_path})")
@@ -955,15 +954,15 @@ def supersede(
             _emit({"error": "invalid", "message": str(exc)})
         return
     _human_only()
-    inv = _get_invariant(store, inv_id)
-    _show_invariant(store, inv, full=full)
+    shown = _show_invariant(store, _get_invariant(store, inv_id), full=full)
     pending = requests.get(store, inv_id)
+    shown = dataclasses.replace(shown, request=pending)
     if pending:
         typer.echo(f"  pending request: {pending.reason} (replacement: {pending.replacement_id or 'none'})")
     if not typer.confirm(f"Supersede {inv_id}? Its test stops running.", default=False):
         raise _fail("not superseded", code=1)
     try:
-        out = lifecycle.supersede(store, cfg, inv_id, reason, replacement)
+        out = lifecycle.supersede(store, cfg, inv_id, reason, replacement, shown=shown)
     except (lifecycle.LifecycleError, KeyError) as exc:
         raise _fail(str(exc)) from None
     typer.echo(f"SUPERSEDED {inv_id}" + (f" by {out['superseded_by']}" if out["superseded_by"] else ""))

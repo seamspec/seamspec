@@ -24,7 +24,7 @@ from typing_extensions import TypedDict  # pydantic needs this one on Python < 3
 
 from . import adr, braindump, journal, requests, verifier
 from .config import Config
-from .hashing import sha256_file, sha256_text
+from .hashing import sha256_bytes, sha256_file, sha256_text
 from .models import DeadEnd, Invariant, InvStatus, Origin, Scope, Verification, Via, utcnow
 from .redact import redact
 from .store import RecordError, Store, atomic_write
@@ -136,9 +136,10 @@ def _move(src: Path, dst: Path) -> None:
 
 
 @contextlib.contextmanager
-def harness_in_place(store: Store, cfg: Config, inv: Invariant) -> Iterator[Invariant]:
+def harness_in_place(store: Store, cfg: Config, inv: Invariant, code: bytes | None = None) -> Iterator[Invariant]:
     """Temporarily copy a PROPOSED harness to its runner's location, so the runner finds it
-    exactly as it will once approved (used by `verify --proposed` and red-green)."""
+    exactly as it will once approved (used by `verify --proposed` and red-green). `code`: the test as the
+    caller read it, to run that and not what is in the file by now."""
     runner = cfg.runners.get(inv.verification.runner)
     if runner is None:
         raise LifecycleError(f"unknown runner {inv.verification.runner!r}")
@@ -148,7 +149,10 @@ def harness_in_place(store: Store, cfg: Config, inv: Invariant) -> Iterator[Inva
     if dst.exists():
         raise LifecycleError(f"{final_rel} already exists; remove it before verifying {inv.id}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dst)
+    if code is None:
+        shutil.copyfile(src, dst)
+    else:
+        dst.write_bytes(code)
     try:
         yield inv.model_copy(update={"verification": inv.verification.model_copy(update={"harness_path": final_rel})})
     finally:
@@ -352,17 +356,21 @@ def propose_decision(
 
 
 def decide_decision(store: Store, adr_id: str, accept: bool, actor: str | None = None, via: Via = "terminal",
-                    client: str | None = None) -> dict[str, Any]:  # fmt: skip
+                    client: str | None = None, shown: adr.Adr | None = None) -> dict[str, Any]:  # fmt: skip
     """Accept or reject a proposed decision that has no rule of its own (human only). A decision
-    linked to rules follows them: it is accepted when its rule is approved (§11.1)."""
+    linked to rules follows them: it is accepted when its rule is approved (§11.1). Refused if the
+    decision is no longer what the caller showed the human (`shown`)."""
     require_interactive(via)
-    record = adr.get(store, adr_id)
-    if record.status != "PROPOSED":
-        raise LifecycleError(f"{adr_id} is {record.status}, not PROPOSED")
-    if record.invariants:
-        raise LifecycleError(f"{adr_id} belongs to {', '.join(record.invariants)}: it follows their review")
     status = "ACCEPTED" if accept else "REJECTED"
-    adr.set_status(store, adr_id, status)
+    with store.lock:
+        record = adr.get(store, adr_id)
+        if record.status != "PROPOSED":
+            raise LifecycleError(f"{adr_id} is {record.status}, not PROPOSED")
+        if record.invariants:
+            raise LifecycleError(f"{adr_id} belongs to {', '.join(record.invariants)}: it follows their review")
+        if shown and shown != record:
+            raise LifecycleError(_changed_since(adr_id))
+        adr.mark(store, record, status)  # the record just compared, not the file read again
     journal.note(store, "decision_accepted" if accept else "decision_rejected", item=adr_id,
                  actor=actor or approver_identity(store), via=via, client=client)  # fmt: skip
     return {"id": adr_id, "status": status}
@@ -372,14 +380,15 @@ def request_supersede(
     store: Store, invariant_id: str, reason: str, replacement_id: str | None = None
 ) -> dict[str, Any]:
     """Ask the human to retire or replace a LOCKED invariant (§11.2). Changes no record."""
-    inv = store.get(invariant_id)
-    if not isinstance(inv, Invariant) or inv.status != InvStatus.LOCKED:
-        raise LifecycleError(f"{invariant_id} is not LOCKED; only locked invariants can be superseded")
     if not reason.strip():
         raise LifecycleError("a reason is required")
-    if replacement_id is not None:
-        _check_replacement(store, invariant_id, replacement_id)
-    requests.save(store, requests.new(invariant_id, reason.strip(), replacement_id))
+    with store.lock:  # the rule may be retired by a person right now
+        inv = store.get(invariant_id)
+        if not isinstance(inv, Invariant) or inv.status != InvStatus.LOCKED:
+            raise LifecycleError(f"{invariant_id} is not LOCKED; only locked invariants can be superseded")
+        if replacement_id is not None:
+            _check_replacement(store, invariant_id, replacement_id)
+        requests.save(store, requests.new(invariant_id, reason.strip(), replacement_id))
     return {"request_id": invariant_id, "status": "pending", "next": "Ask the user to run `seamspec review`."}
 
 
@@ -398,8 +407,13 @@ def _check_replacement(store: Store, old_id: str, replacement_id: str) -> Invari
 # --- human-only operations -----------------------------------------------------------------------
 
 
-def _get_inv(store: Store, inv_id: str) -> Invariant:
-    inv = store.get(inv_id)
+def _get_inv(store: Store, inv_id: str, shown: Shown | None = None) -> Invariant:
+    try:
+        inv = store.get(inv_id)
+    except KeyError:
+        if shown is None:
+            raise
+        raise LifecycleError(f"{inv_id} was removed after it was shown to you, so nothing was decided.") from None
     if not isinstance(inv, Invariant):
         raise LifecycleError(f"{inv_id} is not an invariant")
     return inv
@@ -413,6 +427,55 @@ def _retire_harness(store: Store, inv: Invariant) -> str:
         _move(src, store.root / dst_rel)
         return dst_rel
     return inv.verification.harness_path
+
+
+@dataclass(frozen=True)
+class Shown:
+    """What a person was shown before deciding on a rule: the record, and the hash of the test file bytes the
+    card was made from. Passed back with the answer, so it can't apply to something they didn't see
+    (ADR-20261225-6c0e)."""
+
+    invariant: Invariant
+    harness_sha256: str | None  # None: the test file was missing
+    request: requests.SupersedeRequest | None = None  # retiring a rule: the agent's request, if there was one
+    decision_sha256: str | None = None  # approving a rule: the file of the decision accepted with it, if any
+
+
+def linked_decision(store: Store, inv: Invariant) -> Path | None:
+    """The file of the decision that approving `inv` accepts with it, if there is one."""
+    return adr.path_for(store, inv.adr_id) if inv.status == InvStatus.PROPOSED and inv.adr_id else None
+
+
+UNREADABLE = "unreadable"  # in place of a hash; never equal to one, so a file readable again counts as changed
+
+
+def _sha(path: Path | None) -> str | None:
+    try:
+        data = _bytes(path) if path else None
+    except OSError:
+        return UNREADABLE
+    return None if data is None else sha256_bytes(data)
+
+
+def on_disk(store: Store, inv_id: str, shown: Shown | None = None) -> Shown:
+    """The rule, its test, any request to retire it and any decision accepted with it, as they are now, to
+    compare with what was `shown`."""
+    inv = _get_inv(store, inv_id, shown)
+    test = store.root / inv.verification.harness_path
+    return Shown(inv, _sha(test), requests.get(store, inv_id), _sha(linked_decision(store, inv)))
+
+
+def check_shown(store: Store, inv_id: str, shown: Shown | None) -> Shown:
+    """What is on disk now; a LifecycleError naming what changed if that isn't what was `shown`."""
+    now = on_disk(store, inv_id, shown)
+    if shown and shown != now:
+        what = "the request to retire it" if shown.request != now.request else "the rule, its test or its decision"
+        raise LifecycleError(_changed_since(f"{inv_id}: {what}"))
+    return now
+
+
+def _changed_since(what: str) -> str:
+    return f"{what} changed after it was shown to you, so nothing was decided; review it again."
 
 
 @dataclass
@@ -429,18 +492,28 @@ def approve(
     confirm_config: dict[str, str] | None = None,
     via: Via = "terminal",
     client: str | None = None,
+    shown: Shown | None = None,
+    replaces: Shown | None = None,
 ) -> ApprovalResult:
     """PROPOSED → LOCKED. The caller has shown the human the test's card and checks, and the whole
-    test where §15.1 says so (§12.4.3 rule 4).
+    test where §15.1 says so (§12.4.3 rule 4), and passes it as `shown`: approval is refused if the record,
+    the test file or the linked decision changed since. Every caller in SeamSpec passes it (a test checks this).
+    `replaces`: the locked rule this one is swapped for, as shown with its request. If that changed, also while
+    the test ran, this rule isn't locked, or two rules that contradict each other would be.
 
     Approval writes the runner config fingerprints. If the runner config changed since it was last
     confirmed, the caller must pass `confirm_config`: the fingerprints of exactly the bytes it showed
     the human (`review.show_config_changes`). If the files changed again after that, approval is
     refused, so an unseen version can never be confirmed."""
     require_interactive(via)
-    inv = _get_inv(store, inv_id)
+    inv = _get_inv(store, inv_id, shown)
     if inv.status != InvStatus.PROPOSED:
         raise ApprovalError(f"{inv_id} is {inv.status.value}, not PROPOSED")
+    if shown and shown.invariant != inv:
+        raise ApprovalError(_changed_since(inv_id))
+    decision_sha = _sha(linked_decision(store, inv))
+    if shown and shown.decision_sha256 != decision_sha:
+        raise ApprovalError(_changed_since(f"{inv_id}: the decision accepted with it"))
     runner = cfg.runners.get(inv.verification.runner)
     if runner is None:
         raise ApprovalError(f"{inv_id} uses unknown runner {inv.verification.runner!r}")
@@ -460,11 +533,15 @@ def approve(
     final_rel = runner.harness_path(inv.id)
     final = store.root / final_rel
     staged = inv.model_copy(update={"verification": inv.verification.model_copy(update={"harness_path": final_rel})})
+    if replaces:
+        check_shown(store, replaces.invariant.id, replaces)
     with _harness_moved(store, inv, proposed, final) as harness_sha:
+        if shown and shown.harness_sha256 != harness_sha:  # before running it: unseen code doesn't run either
+            raise ApprovalError(_changed_since(f"{inv_id}: its test file"))
         report = verifier.run(store.root, cfg, [staged], fingerprints=prints)
         if not report.passed:
             raise ApprovalError(f"{inv_id}: its test is not passing, so it can't be approved.\n{_report_text(report)}")
-        locked = _lock(store, cfg, inv, staged, final, harness_sha, prints, actor, via, client)
+        locked = _lock(store, cfg, inv, staged, final, harness_sha, decision_sha, prints, actor, via, client, replaces)
     with contextlib.suppress(OSError):  # tidy the empty per-id folder; kept until now for the way back
         proposed.parent.rmdir()
     return ApprovalResult(locked, report)
@@ -541,10 +618,12 @@ def _lock(
     staged: Invariant,
     final: Path,
     harness_sha: str,
+    decision_sha: str | None,
     prints: dict[str, str],
     actor: str | None,
     via: Via,
     client: str | None,
+    replaces: Shown | None,
 ) -> Invariant:
     """Write what an approval records, all or nothing. Every writer of these files holds `store.lock`, so what
     is undone here is only ever this approval's own. The record goes last: writing it is what locks the rule."""
@@ -557,8 +636,14 @@ def _lock(
             raise ApprovalError(f"{inv.id} was changed while its test was running; review it again.")
         if sha256_file(final) != harness_sha:  # else the hash below would lock code that never ran
             raise ApprovalError(f"{inv.id}: its test file was edited while it was running; review it again.")
+        decision = linked_decision(store, inv)
+        text = _bytes(decision) if decision else None  # read once: what is compared is what is accepted
+        if (None if text is None else sha256_bytes(text)) != decision_sha:
+            raise ApprovalError(f"{inv.id}: its decision was changed while its test was running; review it again.")
         if verifier.current_fingerprints(store.root, cfg) != prints:
             raise ApprovalError(f"runner config changed while {inv.id}'s test was running; review it again.")
+        if replaces:
+            check_shown(store, replaces.invariant.id, replaces)
         locked = staged.model_copy(
             update={
                 "status": InvStatus.LOCKED,
@@ -571,16 +656,15 @@ def _lock(
             }
         )
         locked = Invariant.model_validate(locked.model_dump())
-        kept = [store.root / verifier.FINGERPRINTS_REL]
-        if inv.adr_id and (decision := adr.path_for(store, inv.adr_id)):
-            kept.append(decision)
-        before = {path: _bytes(path) for path in kept}
+        prints_file = store.root / verifier.FINGERPRINTS_REL
+        before = {prints_file: _bytes(prints_file)}
+        if decision and text is not None:
+            before[decision] = text
         journal_size = journal.size(store)
         try:
             verifier.confirm_fingerprints(store, prints)
-            if locked.adr_id:
-                with contextlib.suppress(KeyError):
-                    adr.set_status(store, locked.adr_id, "ACCEPTED")
+            if decision and text is not None:
+                adr.mark(store, adr.parse(adr.decode(text), decision), "ACCEPTED")
             journal.append(store, staged.id, "PROPOSED", "LOCKED", who, via, client)
             store.save(locked)
         except BaseException as exc:
@@ -673,47 +757,50 @@ def supersede(
     actor: str | None = None,
     via: Via = "terminal",
     client: str | None = None,
+    shown: Shown | None = None,
 ) -> dict[str, Any]:
     """LOCKED → SUPERSEDED, by explicit command or by approving a pending request (§11.2).
 
     A replacement must already be LOCKED: the old rule is never retired in favor of a rule that is
     still only proposed, or a review that stops in between would leave the behavior with no rule at
     all (dogfooding #10, ADR-20261013-7c2e). Callers approve the replacement first. A retirement
-    with no replacement stays possible, and says so."""
+    with no replacement stays possible, and says so. Refused if the rule, its test or the agent's request
+    is no longer what the caller showed the human (`shown`)."""
     require_interactive(via)
-    inv = _get_inv(store, inv_id)
-    if inv.status != InvStatus.LOCKED:
-        raise LifecycleError(f"{inv_id} is {inv.status.value}, not LOCKED")
-    pending = requests.get(store, inv_id)
-    reason = (reason or (pending.reason if pending else "")).strip()
-    replacement_id = replacement_id or (pending.replacement_id if pending else None)
-    if not reason:
-        raise LifecycleError("a reason is required (or a pending supersede request)")
-    if replacement_id is not None and _check_replacement(store, inv_id, replacement_id).status != InvStatus.LOCKED:
-        raise LifecycleError(
-            f"{inv_id} isn't retired yet: its replacement {replacement_id} is still only proposed. Approve the"
-            " replacement first (`seamspec review` does both as one decision), so the behavior is never left"
-            " without a rule."
-        )
-
     who = actor or approver_identity(store)
-    harness = _retire_harness(store, inv)
-    retired = inv.model_copy(
-        update={
-            "status": InvStatus.SUPERSEDED,
-            "status_reason": reason,
-            "superseded_by": replacement_id,
-            "decided_via": via,
-            "verification": inv.verification.model_copy(update={"harness_path": harness}),
-        }
-    )
-    store.save(Invariant.model_validate(retired.model_dump()))
-    journal.append(store, inv.id, "LOCKED", "SUPERSEDED", who, via, client)
-    requests.clear(store, inv_id)
-    if inv.adr_id:
-        with contextlib.suppress(KeyError):
-            adr.set_status(store, inv.adr_id, "SUPERSEDED")
-    return {"id": inv_id, "status": "SUPERSEDED", "superseded_by": replacement_id}
+    with store.lock:
+        now = check_shown(store, inv_id, shown)
+        inv, pending = now.invariant, now.request
+        if inv.status != InvStatus.LOCKED:
+            raise LifecycleError(f"{inv_id} is {inv.status.value}, not LOCKED")
+        reason = (reason or (pending.reason if pending else "")).strip()
+        replacement_id = replacement_id or (pending.replacement_id if pending else None)
+        if not reason:
+            raise LifecycleError("a reason is required (or a pending supersede request)")
+        if replacement_id is not None and _check_replacement(store, inv_id, replacement_id).status != InvStatus.LOCKED:
+            raise LifecycleError(
+                f"{inv_id} isn't retired yet: its replacement {replacement_id} is still only proposed. Approve the"
+                " replacement first (`seamspec review` does both as one decision), so the behavior is never left"
+                " without a rule."
+            )
+
+        harness = _retire_harness(store, inv)
+        retired = inv.model_copy(
+            update={
+                "status": InvStatus.SUPERSEDED,
+                "status_reason": reason,
+                "superseded_by": replacement_id,
+                "decided_via": via,
+                "verification": inv.verification.model_copy(update={"harness_path": harness}),
+            }
+        )
+        store.save(Invariant.model_validate(retired.model_dump()))
+        journal.append(store, inv.id, "LOCKED", "SUPERSEDED", who, via, client)
+        requests.clear(store, inv_id)
+        if inv.adr_id:
+            with contextlib.suppress(KeyError):
+                adr.set_status(store, inv.adr_id, "SUPERSEDED")
+        return {"id": inv_id, "status": "SUPERSEDED", "superseded_by": replacement_id}
 
 
 def set_critical(

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from . import review
-from .core import testview
+from .core import lifecycle, testview
 from .core.models import DeadEnd, Invariant
 from .core.scope import matches
 from .core.store import Store
@@ -48,6 +48,8 @@ def _test(store: Store, inv: Invariant) -> dict[str, Any]:
 
 
 def _rule(store: Store, inv: Invariant) -> dict[str, Any]:
+    decision = lifecycle.linked_decision(store, inv)
+    text = {"decision_accepted_with_it": decision.read_text("utf-8", errors="replace")} if decision else {}
     return {
         "id": inv.id,
         "status": inv.status.value,
@@ -58,6 +60,7 @@ def _rule(store: Store, inv: Invariant) -> dict[str, Any]:
         "why": {"type": inv.origin.type, "text": inv.origin.text},
         "test": _test(store, inv),
         "replaces": [{"id": i, "title": t, "note": n} for i, t, n in review.replaces(store, inv)],
+        **text,
     }
 
 

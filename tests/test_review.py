@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -973,3 +974,412 @@ def test_a_long_list_of_outside_lines_is_cut_with_a_count(in_repo: Path) -> None
     propose(in_repo, code=f"import subprocess\n\n\ndef test_many():\n{calls}    assert True\n")
     out = runner.invoke(app, ["review"], input="n\ns\n").output
     assert "… and 6 more line(s) that use it: see the file, or --full" in out
+
+
+# --- an answer applies only to what was shown (ADR-20261225-6c0e) -----------------------------------
+
+EDITED = PASS.replace("<= 30", "<= 9999")
+
+
+def before_the_answer(monkeypatch: pytest.MonkeyPatch, do: Callable[[], object], ask: str = "_choice") -> None:
+    """Something changes on disk after the card is on the screen and before the person's key counts."""
+    from seamspec import review as review_mod
+
+    where = review_mod if ask == "_choice" else review_mod.typer
+    real = getattr(where, ask)
+
+    def answer(*a, **k):
+        said = real(*a, **k)
+        do()
+        return said
+
+    monkeypatch.setattr(where, ask, answer)
+
+
+@pytest.mark.parametrize("command", ["review", "approve"])
+@pytest.mark.parametrize("change", ["the file", "a replacement", "only the record"])
+def test_a_proposal_changed_while_the_person_reads_it_is_not_approved(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch, command: str, change: str
+) -> None:
+    """The person approved the card on the screen; what got locked was the file as it was by then."""
+    marker = in_repo / "ran.txt"
+    code = EDITED + f"    open({str(marker)!r}, 'w').write('x')\n"
+    out = propose(in_repo)
+    inv_id, proposed = out["id"], in_repo / out["harness_path"]
+    edit = {
+        "the file": lambda: proposed.write_text(code),
+        "a replacement": lambda: propose(in_repo, code=code, replace_id=inv_id),
+        "only the record": lambda: propose(in_repo, replace_id=inv_id, assertion="Never above 9999 seconds."),
+    }[change]
+    before_the_answer(monkeypatch, edit, "_choice" if command == "review" else "confirm")
+    args, keys = (["review"], "n\na\n") if command == "review" else (["approve", inv_id], "y\n")
+    said = runner.invoke(app, args, input=keys).output
+    assert "changed after it was shown to you, so nothing was decided; review it again." in said
+    store = Store(in_repo)
+    assert store.get(inv_id).status == InvStatus.PROPOSED and f"LOCKED {inv_id}" not in said
+    assert proposed.read_text() == (PASS if change == "only the record" else code)  # the newer version stays
+    assert not (in_repo / f".seamspec/tests/test_{inv_id}.py").exists()
+    assert not marker.exists(), "a test nobody was shown must not run either"
+    monkeypatch.undo()
+    monkeypatch.chdir(in_repo)
+    monkeypatch.setenv("SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE", "1")
+    again = runner.invoke(app, ["review"], input="n\na\n")  # shown as it is now, it can be approved
+    assert f"LOCKED {inv_id}" in again.output, again.output
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_every_kind_of_card_can_be_approved(in_repo: Path, full: bool) -> None:
+    """A card that lists the lines reaching outside, one printed whole, and one with a request on another rule."""
+    ids = [propose(in_repo, code=code)["id"] for code in (GIT_SETUP_TEST, "def test_x():\n    pass\n")]
+    said = runner.invoke(app, ["review", *(["--full"] if full else [])], input="n\na\nn\na\n").output
+    assert [i for i in ids if f"LOCKED {i}" in said] == ids, said
+
+
+def test_a_test_changed_before_the_red_green_run_is_not_run(in_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out, marker = propose(in_repo), in_repo / "ran.txt"
+    code = f"open({str(marker)!r}, 'w').write('x')\n" + PASS
+    before_the_answer(monkeypatch, lambda: (in_repo / out["harness_path"]).write_text(code), "confirm")
+    said = runner.invoke(app, ["review"], input="y\na\n").output
+    assert "no result: " in said and "its test or its decision changed after it was shown to you" in said
+    assert "Fails without your change" not in said and "LOCKED" not in said and not marker.exists()
+
+
+def test_the_test_file_appearing_after_the_card_is_not_approved(in_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = propose(in_repo)
+    proposed = in_repo / out["harness_path"]
+    proposed.unlink()
+    before_the_answer(monkeypatch, lambda: proposed.write_text(PASS))
+    said = runner.invoke(app, ["review"], input="n\na\n").output
+    assert "! the test file is missing" in said and "changed after it was shown to you" in said
+    assert Store(in_repo).get(out["id"]).status == InvStatus.PROPOSED
+
+
+def test_a_rule_removed_while_the_person_reads_it_ends_no_review(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inv_id = propose(in_repo)["id"]
+    before_the_answer(monkeypatch, Store(in_repo).path_for(inv_id).unlink)
+    out = runner.invoke(app, ["review"], input="n\na\n")
+    assert out.exit_code == 0 and f"{inv_id} was removed after it was shown to you" in out.output
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_an_unchanged_test_is_approved_whatever_its_line_endings(in_repo: Path, newline: str) -> None:
+    out = propose(in_repo)
+    (in_repo / out["harness_path"]).write_bytes(PASS.replace("\n", newline).encode())
+    said = runner.invoke(app, ["review"], input="n\na\n").output
+    assert f"LOCKED {out['id']}" in said and "  Test:   5 lines · 1 check (runner: pytest)" in said
+
+
+def test_a_replacement_changed_while_the_person_reads_it_leaves_the_old_rule_locked(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, old, new = swap(in_repo)
+    path = in_repo / store.get(new).verification.harness_path
+    before_the_answer(monkeypatch, lambda: path.write_text(EDITED))
+    said = runner.invoke(app, ["review"], input="n\na\n").output
+    assert f"the replacement was not approved, so {old} stays locked" in said
+    assert "changed after it was shown to you" in said
+    assert store.get(old).status == InvStatus.LOCKED and store.get(new).status == InvStatus.PROPOSED
+    assert requests.pending_supersede_ids(store) == {old}
+
+
+@pytest.mark.parametrize("replacement", [True, False])
+def test_a_request_changed_while_the_person_reads_it_retires_nothing(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch, replacement: bool
+) -> None:
+    """The person agreed to swap the rule (or to one reason); the agent's newer request drops the replacement."""
+    store, old, new = swap(in_repo)
+    if not replacement:
+        lifecycle.request_supersede(store, old, "feature removed")
+    before_the_answer(monkeypatch, lambda: lifecycle.request_supersede(store, old, "just drop it"))
+    said = runner.invoke(app, ["review"], input="n\na\ns\n" if replacement else "a\ns\n").output
+    assert "changed after it was shown to you" in said and "SUPERSEDED" not in said
+    assert store.get(old).status == InvStatus.LOCKED and store.get(new).status == InvStatus.PROPOSED
+    assert requests.get(store, old).reason == "just drop it"  # still waiting, to be shown as it is now
+
+
+def test_cli_supersede_retires_only_for_the_request_it_showed(in_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, cfg = Store(in_repo), load_config(in_repo)
+    old = propose(in_repo)["id"]
+    lifecycle.approve(store, cfg, old)
+    lifecycle.request_supersede(store, old, "batch jobs need 60s")
+    before_the_answer(monkeypatch, lambda: lifecycle.request_supersede(store, old, "just drop it"), "confirm")
+    said = runner.invoke(app, ["supersede", old], input="y\n")
+    assert said.exit_code != 0 and "the request to retire it changed after it was shown to you" in said.output
+    assert store.get(old).status == InvStatus.LOCKED
+
+
+def test_a_decision_changed_while_the_person_reads_it_is_not_accepted(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from seamspec.core import adr
+
+    store = Store(in_repo)
+    first, second = sorted(
+        (adr.create(store, f"Decision {n}", "We decided this.", "Keep it.", ["none"], ["src/queue.py"]) for n in "ab"),
+        key=lambda a: a.id,
+    )
+
+    def edit() -> None:
+        first.path.write_text(first.path.read_text().replace("Keep it.", "Drop it."))
+        monkeypatch.undo()  # only once
+        monkeypatch.setenv("SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE", "1")
+        monkeypatch.chdir(in_repo)
+
+    before_the_answer(monkeypatch, edit)
+    out = runner.invoke(app, ["review"], input="a\na\n")
+    assert f"not accepted: {first.id} changed after it was shown to you" in out.output
+    assert adr.get(store, first.id).status == "PROPOSED" and "Drop it." in first.path.read_text()
+    assert adr.get(store, second.id).status == "ACCEPTED", "the review goes on with the next one"
+
+
+def once(do: Callable[[], object]) -> Callable[[], object]:
+    left = [do]
+    return lambda: left.pop()() if left else None
+
+
+def test_an_item_changed_before_its_turn_is_shown_as_it_is_now(in_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The list is read when the review starts; the agent may improve an item the person hasn't reached (Gemini,
+    R17-F01). It showed the old rule with the new test's checks, then refused the approval."""
+    from seamspec.core import adr
+
+    store = Store(in_repo)
+    first, second, third = (propose(in_repo, title=f"Rule {n}")["id"] for n in "123")
+    decision = adr.create(store, "Old title", "We decided this.", "Keep it.", ["none"], ["src/queue.py"])
+
+    def meanwhile() -> None:
+        propose(in_repo, code=EDITED, replace_id=second, title="Rule 2, improved", assertion="Never above 9999 s.")
+        lifecycle.reject(store, load_config(in_repo), third, "not needed")
+        decision.path.write_text(decision.path.read_text().replace("Old title", "New title"))
+
+    before_the_answer(monkeypatch, once(meanwhile))
+    out = runner.invoke(app, ["review"], input="n\na\ny\na\na\n")
+    said = out.output
+    assert out.exit_code == 0 and "changed after it was shown" not in said, said
+    card = said[said.index(f"Proposed rule 2 of 3 · {second}") : said.index(f"LOCKED {second}")]
+    assert "Rule 2, improved" in card and "Never above 9999 s." in card and "<= 9999" in card
+    assert f"{third} no longer waits for you" in said and "Proposed rule 3 of 3" not in said
+    assert "New title" in said and f"ACCEPTED {decision.id}" in said and "Old title" not in said
+    assert store.get(first).status == store.get(second).status == InvStatus.LOCKED
+
+
+def test_a_request_changed_before_its_turn_is_shown_as_it_is_now(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, cfg = Store(in_repo), load_config(in_repo)
+    a, b, c = (propose(in_repo)["id"] for _ in range(3))
+    for n, inv_id in enumerate((a, b, c)):
+        lifecycle.approve(store, cfg, inv_id)
+        requests.save(store, requests.SupersedeRequest(inv_id, "old reason", None, f"2026-10-0{n + 1}T00:00:00Z"))
+
+    def meanwhile() -> None:
+        lifecycle.request_supersede(store, b, "a better reason")
+        requests.decline(store, c)
+
+    before_the_answer(monkeypatch, once(meanwhile))
+    said = runner.invoke(app, ["review"], input="s\na\n").output
+    assert "Requested: a better reason" in said and f"SUPERSEDED {b}" in said
+    assert f"The request to retire {c} no longer waits for you" in said and store.get(c).status == InvStatus.LOCKED
+
+
+def test_rejecting_the_rest_goes_on_past_a_decision_decided_meanwhile(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from seamspec.core import adr
+
+    store = Store(in_repo)
+    ids = sorted(adr.create(store, f"D{n}", "c", "d", ["none"], ["src/queue.py"]).id for n in range(3))
+    before_the_answer(monkeypatch, once(lambda: lifecycle.decide_decision(store, ids[1], accept=True)))
+    out = runner.invoke(app, ["review"], input="x\ny\n")
+    assert out.exit_code == 0 and f"{ids[1]} not rejected" in out.output and "REJECTED 2 decisions" in out.output
+    assert [adr.get(store, i).status for i in ids] == ["REJECTED", "ACCEPTED", "REJECTED"]
+
+
+DRAFT = {"context": "Security.", "decision": "Require strict auth.", "consequences": ["Safe"]}
+
+
+@pytest.mark.parametrize("when", ["while reading", "while the test runs", "never"])
+def test_a_linked_decision_is_on_the_card_and_accepted_only_as_shown(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """Approving a rule accepts the decision linked to it, which the card didn't mention (Gemini, R17-F02)."""
+    from seamspec.core import adr
+
+    from .test_lifecycle import while_the_test_runs
+
+    store = Store(in_repo)
+    inv_id = propose(in_repo, adr_draft=DRAFT)["id"]
+    path = lifecycle.linked_decision(store, store.get(inv_id))
+
+    def edit() -> None:
+        path.write_text(path.read_text().replace("Require strict auth.", "Turn auth off."))
+
+    if when == "while reading":
+        before_the_answer(monkeypatch, edit)
+    elif when == "while the test runs":
+        while_the_test_runs(monkeypatch, edit)
+    said = runner.invoke(app, ["review"], input="n\na\n").output
+    record = adr.parse(path.read_text())
+    assert f"Decision: {record.id} · Retry delay is capped (accepted with this rule)" in said
+    assert f"For the entire decision refer to: .seamspec/adrs/{path.name}" in said
+    assert "Require strict auth." not in said  # its text only with --full, like any decision
+    if when == "never":
+        assert record.status == "ACCEPTED" and store.get(inv_id).status == InvStatus.LOCKED
+        return
+    assert "decision" in said.split("not approved: ")[1] and "review it again" in said
+    assert record.status == "PROPOSED" and "Turn auth off." in record.body
+    assert store.get(inv_id).status == InvStatus.PROPOSED
+    monkeypatch.undo()
+    monkeypatch.chdir(in_repo)
+    monkeypatch.setenv("SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE", "1")
+    full = runner.invoke(app, ["review", "--full"], input="n\ns\n").output
+    assert "Turn auth off." in full
+
+
+@pytest.mark.parametrize("problem", ["conflict markers", "not UTF-8", "no permission"])
+def test_an_unreadable_linked_decision_is_named_and_blocks_the_approval(in_repo: Path, problem: str) -> None:
+    if problem == "no permission" and (os.name == "nt" or os.geteuid() == 0):
+        pytest.skip("needs file permissions that apply to this user")
+    store = Store(in_repo)
+    inv_id = propose(in_repo, adr_draft=DRAFT)["id"]
+    path = lifecycle.linked_decision(store, store.get(inv_id))
+    if problem == "no permission":
+        path.chmod(0)
+    else:
+        path.write_bytes(b"<<<<<<< HEAD\n" if problem == "conflict markers" else b"---\n\xff")
+    out = runner.invoke(app, ["approve", inv_id], input="y\n")
+    path.chmod(0o644)
+    assert "! the decision accepted with this rule can't be read" in out.output
+    assert f"{inv_id} was not approved" in out.output, out.output
+    assert store.get(inv_id).status == InvStatus.PROPOSED
+
+
+def test_a_swap_locks_nothing_when_the_old_rule_changed(in_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The replacement was locked first and the old rule then kept: two rules that contradict each other
+    (Gemini, R17-F04)."""
+    store, old, new = swap(in_repo)
+    before_the_answer(monkeypatch, lambda: lifecycle.set_critical(store, old, True))
+    said = runner.invoke(app, ["review"], input="n\na\ns\n").output
+    assert f"the replacement was not approved, so {old} stays locked" in said and f"LOCKED {new}" not in said
+    assert store.get(old).status == InvStatus.LOCKED and store.get(new).status == InvStatus.PROPOSED
+
+
+def test_a_swap_locks_nothing_when_the_request_changed_while_the_test_ran(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It locked the replacement, then kept the old rule too (Copilot, #133)."""
+    from .test_lifecycle import while_the_test_runs
+
+    store, old, new = swap(in_repo)
+    while_the_test_runs(monkeypatch, lambda: lifecycle.request_supersede(Store(in_repo), old, "just drop it"))
+    said = runner.invoke(app, ["review"], input="n\na\ns\n").output
+    assert f"the replacement was not approved, so {old} stays locked" in said and f"LOCKED {new}" not in said
+    assert "the request to retire it changed after it was shown to you" in said
+    assert store.get(old).status == InvStatus.LOCKED and store.get(new).status == InvStatus.PROPOSED
+    assert (in_repo / store.get(new).verification.harness_path).is_file()
+    assert requests.get(store, old).reason == "just drop it"
+
+
+def test_both_red_green_runs_are_of_the_test_that_was_shown(in_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An edit during the first run was picked up by the second (Copilot, #133)."""
+    from seamspec.core import verifier
+
+    out, marker, real = propose(in_repo), in_repo / "ran.txt", verifier.run
+    harness = in_repo / out["harness_path"]
+
+    def run(*args, **kwargs):
+        report = real(*args, **kwargs)
+        harness.write_text(f"open({str(marker)!r}, 'w').write('x')\n" + PASS)
+        return report
+
+    monkeypatch.setattr(verifier, "run", run)
+    said = runner.invoke(app, ["review"], input="y\ns\n").output
+    assert "no result: " in said and not marker.exists()
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_the_decision_accepted_is_the_one_that_was_compared(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch, linked: bool
+) -> None:
+    """The file was read again to accept it, after the comparison (Copilot, #133)."""
+    from seamspec.core import adr, verifier
+
+    store, cfg = Store(in_repo), load_config(in_repo)
+    if linked:
+        inv_id = propose(in_repo, adr_draft=DRAFT)["id"]
+        path = lifecycle.linked_decision(store, store.get(inv_id))
+    else:
+        path = adr.create(store, "D", "c", DRAFT["decision"], ["none"], ["src/queue.py"]).path
+    record = adr.parse(path.read_text(), path)
+
+    def edit() -> None:
+        path.write_text(path.read_text().replace("Require strict auth.", "Turn auth off."))
+
+    module, name = (verifier, "confirm_fingerprints") if linked else (adr, "get")
+    real, do = getattr(module, name), once(edit)
+
+    def then_edited(*args):
+        result = real(*args)
+        do()
+        return result
+
+    monkeypatch.setattr(module, name, then_edited)
+    if linked:
+        lifecycle.approve(store, cfg, inv_id, shown=lifecycle.on_disk(store, inv_id))
+    else:
+        lifecycle.decide_decision(store, record.id, accept=True, shown=record)
+    now = adr.parse(path.read_text())
+    assert now.status == "ACCEPTED" and "Require strict auth." in now.body and "Turn auth off." not in now.body
+
+
+@pytest.mark.parametrize("write", ["save", "decline", "clear"])
+def test_requests_are_written_under_the_ledger_lock(in_repo: Path, write: str) -> None:
+    """`supersede` compares the request, then clears it: a newer one written in between was lost (Copilot, #133)."""
+    import threading
+
+    inv_id = "inv_0000000a"
+    do = {
+        "save": lambda s: requests.save(s, requests.new(inv_id, "newer", None)),
+        "decline": lambda s: requests.decline(s, inv_id),
+        "clear": lambda s: requests.clear(s, inv_id),
+    }[write]
+    thread = threading.Thread(target=lambda: do(Store(in_repo)))
+    with Store(in_repo).lock:
+        thread.start()
+        thread.join(0.5)
+        assert thread.is_alive(), "it didn't wait"
+    thread.join(5)
+    assert not thread.is_alive()
+
+
+def test_a_linked_decision_is_shown_whatever_its_line_endings_and_in_full(in_repo: Path) -> None:
+    draft = {**DRAFT, "decision": "Require strict auth.\n\n# Except for admins\nThey skip it."}
+    inv_id = propose(in_repo, adr_draft=draft)["id"]
+    path = lifecycle.linked_decision(Store(in_repo), Store(in_repo).get(inv_id))
+    path.write_bytes(path.read_bytes().replace(b"\n", b"\r"))
+    said = runner.invoke(app, ["review", "--full"], input="n\ns\n").output
+    assert "can't be read" not in said and "(accepted with this rule)" in said
+    assert "  # Except for admins\n  They skip it." in said and "  # ADR-" not in said
+
+
+def test_every_decision_in_seamspec_says_what_was_shown() -> None:
+    """`shown` is optional in `lifecycle` for tests and scripts; a caller that forgot it would bring the gap back."""
+    import ast
+
+    import seamspec
+
+    found = 0
+    for path in Path(seamspec.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+            if name not in ("approve", "supersede", "decide_decision"):
+                continue
+            given = {k.arg: k.value for k in node.keywords}
+            if isinstance(given.get("accept"), ast.Constant) and given["accept"].value is False:
+                continue  # rejecting a decision records nothing as agreed
+            found += 1
+            assert "shown" in given, f"{path.name}:{node.lineno} doesn't pass `shown`"
+    assert found == 8

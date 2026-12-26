@@ -29,6 +29,7 @@ import json
 import secrets
 import string
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -155,6 +156,19 @@ def _checks_text(store: Store, inv: Invariant) -> list[str]:
     return lines
 
 
+def _decision_text(store: Store, inv: Invariant) -> list[str]:
+    """Approving the rule accepts its linked decision too, so the dialog shows it in full."""
+    path = lifecycle.linked_decision(store, inv)
+    if path is None:
+        return []
+    rel = path.relative_to(store.root).as_posix()
+    try:
+        text = path.read_text("utf-8", errors="replace")
+    except OSError as exc:
+        return ["", f"The decision accepted with this rule ({rel}) can't be read: {exc.strerror}"]
+    return ["", f"Decision accepted with this rule ({rel}):", _quote(text)]
+
+
 def _message(store: Store, cfg: Config, state: dict[str, Any]) -> str:
     kind, item_id = state["queue"][state["i"]]
     record = store.get(item_id)
@@ -208,7 +222,8 @@ def _message(store: Store, cfg: Config, state: dict[str, Any]) -> str:
                     for part in (f"Replaces {old_id} ({note}):", _quote(title))),
                   *_checks_text(store, record), f"Red-green: {state.get('rg') or 'not run'}",
                   f"Scope: {', '.join(record.scope.paths)}", f"Why ({record.origin.type}):",
-                  _quote(review.cut(record.origin.text, 600)), "", _test_text(store, record)]  # fmt: skip
+                  _quote(review.cut(record.origin.text, 600)), *_decision_text(store, record), "",
+                  _test_text(store, record)]  # fmt: skip
         if verifier.check_fingerprints(store.root, cfg):
             lines.append("Runner config changed since it was last confirmed: approve in a terminal "
                          "(`seamspec review`) after checking it.")  # fmt: skip
@@ -234,9 +249,18 @@ def _rendered(store: Store, cfg: Config, state: dict[str, Any]) -> tuple[str, di
     return _message(store, cfg, state), schema
 
 
-def _digest(store: Store, cfg: Config, state: dict[str, Any]) -> str:
-    message, schema = _rendered(store, cfg, state)
-    return hashlib.sha256((message + json.dumps(schema, sort_keys=True)).encode("utf-8")).hexdigest()
+def _on_disk(store: Store, state: dict[str, Any]) -> lifecycle.Shown | None:
+    """The whole record, its test, request and decision: a dialog leaves some of it out (tags, a long origin)."""
+    kind, item_id = state["queue"][state["i"]]
+    return None if kind == "de" else lifecycle.on_disk(store, item_id)
+
+
+def _digest(message: str, schema: dict[str, Any], disk: lifecycle.Shown | None) -> str:
+    parts: list[Any] = [message, schema]
+    if disk:
+        request = asdict(disk.request) if disk.request else None
+        parts += [disk.invariant.model_dump(mode="json"), disk.harness_sha256, request, disk.decision_sha256]
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _unchanged(store: Store, cfg: Config, state: dict[str, Any]) -> bool:
@@ -244,14 +268,21 @@ def _unchanged(store: Store, cfg: Config, state: dict[str, Any]) -> bool:
     request and the record are on disk, so another process could change them while the dialog is open;
     the answer must never apply to something the human didn't see."""
     try:
-        return _digest(store, cfg, state) == state.get("shown")
+        disk = _on_disk(store, state)
+        return _digest(*_rendered(store, cfg, state), disk) == state.get("shown")
     except (KeyError, OSError):
         return False
 
 
 def _dialog(store: Store, cfg: Config, state: dict[str, Any]) -> InputRequiredResult:
+    disk = _on_disk(store, state)  # read first: a change made while the dialog is put together counts as one
+    now = _digest("", {}, disk)
+    if state.get("rg") is not None and state.get("rg_for") != now:  # it is about the version before this one
+        state["rg"] = None
+        state["note"] = state.get("note") or "This item changed, so its red-green result was dropped. Here it is now."
+    state["rg_for"] = now
     message, schema = _rendered(store, cfg, state)
-    state["shown"] = _digest(store, cfg, state)
+    state["shown"] = _digest(message, schema, disk)
     state["key"] = f"q{state['n']}"
     state["n"] += 1
     request = ElicitRequest(params=ElicitRequestFormParams(message=message, requested_schema=schema))
@@ -288,14 +319,18 @@ def _apply(store: Store, cfg: Config, state: dict[str, Any], answer: object, cli
                    f"it), so nothing was changed for it and the review stopped. {FALLBACK}")  # fmt: skip
     if not _still_pending(store, kind, item_id):
         return _next(state, None)  # decided elsewhere meanwhile: nothing to apply
+    try:
+        shown = _on_disk(store, state)  # read before the check below, so a change made after it is refused too
+    except KeyError:  # removed since the check above
+        return _next(state, None)
     if not _unchanged(store, cfg, state):
         state["note"] = "This item changed after the dialog was shown, so your answer wasn't applied. Here it is again."
         return None
     reason = str(content.get("reason") or "").strip()
     handlers: dict[str, Callable[[], None]] = {
         "de": lambda: _apply_dead_end(store, state, item_id, choice, reason, client),
-        "sup": lambda: _apply_supersede(store, cfg, state, item_id, choice, reason, client),
-        "inv": lambda: _apply_proposal(store, cfg, state, item_id, choice, reason, content, client),
+        "sup": lambda: _apply_supersede(store, cfg, state, item_id, choice, reason, client, shown),
+        "inv": lambda: _apply_proposal(store, cfg, state, item_id, choice, reason, content, client, shown),
     }
     handlers[kind]()
 
@@ -315,7 +350,7 @@ def _apply_dead_end(store: Store, state: dict[str, Any], de_id: str, choice: str
 
 
 def _apply_supersede(store: Store, cfg: Config, state: dict[str, Any], inv_id: str, choice: str, reason: str,
-                     client: str | None) -> None:  # fmt: skip
+                     client: str | None, shown: lifecycle.Shown | None) -> None:  # fmt: skip
     if choice == "skip":
         _declined.add(inv_id)
         return _next(state, f"{inv_id}: supersede request skipped")
@@ -327,7 +362,7 @@ def _apply_supersede(store: Store, cfg: Config, state: dict[str, Any], inv_id: s
         return _next(state, f"{inv_id}: supersede declined, the rule stays locked ({reason})")
     req = requests.get(store, inv_id)
     try:
-        out = lifecycle.supersede(store, cfg, inv_id, via="chat", client=client)
+        out = lifecycle.supersede(store, cfg, inv_id, via="chat", client=client, shown=shown)
     except lifecycle.LifecycleError as exc:  # e.g. the replacement was rejected meanwhile
         return _next(state, f"{inv_id}: not superseded, the rule stays locked: {str(exc).splitlines()[0]}")
     rep = out.get("superseded_by")
@@ -335,13 +370,16 @@ def _apply_supersede(store: Store, cfg: Config, state: dict[str, Any], inv_id: s
 
 
 def _apply_proposal(store: Store, cfg: Config, state: dict[str, Any], inv_id: str, choice: str, reason: str,
-                    content: dict[str, Any], client: str | None) -> None:  # fmt: skip
+                    content: dict[str, Any], client: str | None, shown: lifecycle.Shown | None) -> None:  # fmt: skip
     if state["phase"] == "run":
         state["phase"] = "decide"
         if choice == "run":
-            inv = store.get(inv_id)
-            assert isinstance(inv, Invariant)
-            result = redgreen.check(store, cfg, inv)
+            assert shown is not None
+            result = redgreen.check(store, cfg, shown.invariant, shown.harness_sha256)
+            if lifecycle.on_disk(store, inv_id, shown) != shown:  # the result is about the version it ran
+                state["note"] = "The rule or its test changed while it ran, so there is no result. Here it is now."
+                state["rg"] = None
+                return None
             state["rg"] = result.line() + (f" {result.hint()}" if result.hint() else "")
         else:
             state["rg"] = "not run (you chose not to run it)"
@@ -366,7 +404,7 @@ def _apply_proposal(store: Store, cfg: Config, state: dict[str, Any], inv_id: st
         extra = f"; recorded as dead end {out['dead_end']}" if "dead_end" in out else ""
         return _next(state, f"{inv_id}: rejected ({reason}){extra}")
     try:
-        lifecycle.approve(store, cfg, inv_id, via="chat", client=client)
+        lifecycle.approve(store, cfg, inv_id, via="chat", client=client, shown=shown)
     except lifecycle.LifecycleError as exc:
         return _next(state, f"{inv_id}: not approved: {str(exc).splitlines()[0]}")
     return _next(state, f"{inv_id}: approved (LOCKED)")
@@ -417,13 +455,18 @@ def step(
         return _finish(store, state, str(stop))
     except lifecycle.LifecycleError as exc:
         _next(state, f"{state['queue'][state['i']][1]}: not changed: {str(exc).splitlines()[0]}")
-    while state["i"] < len(state["queue"]) and not _still_pending(store, *state["queue"][state["i"]]):
-        _next(state, None)  # decided elsewhere meanwhile
-    if state["i"] >= len(state["queue"]):
-        return _finish(store, state)
-    if state["n"] >= MAX_DIALOGS:
-        return _finish(store, state, "Paused after several dialogs: call open_review again to go on.")
-    return _dialog(store, cfg, state)
+    while state["i"] < len(state["queue"]):
+        item = state["queue"][state["i"]]
+        if _still_pending(store, *item):
+            if state["n"] >= MAX_DIALOGS:
+                return _finish(store, state, "Paused after several dialogs: call open_review again to go on.")
+            try:
+                return _dialog(store, cfg, state)
+            except KeyError:
+                if _still_pending(store, *item):
+                    raise
+        _next(state, None)  # decided or removed elsewhere meanwhile
+    return _finish(store, state)
 
 
 def can_show_dialogs(protocol_version: str | None, capabilities: object) -> bool:
