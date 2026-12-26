@@ -20,10 +20,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import journal, runners
+from . import adr, journal, runners
 from .config import ConfigError, load_config
 from .schemas import validation_errors
 from .scope import matches
+from .store import RecordError, Store
 from .verifier import (
     FINGERPRINTS_REL,
     check_fingerprints,
@@ -135,7 +136,6 @@ def default_base() -> str:
 
 def _local_checks(root: Path, cfg: Any, records: dict[str, dict[str, Any]], report: DoctorReport) -> None:
     from ..installers import claude_plugin, directive, git_hooks, lint_exclusions
-    from .store import RecordError, Store
 
     report.checks += ["journal", "directive", "pre-commit hook", "allowlist", "machine path", "host files", "linters"]
     for item in lint_exclusions.plan(root, cfg.runners).items:  # ADR-20261201-7c4e
@@ -392,6 +392,9 @@ def run(root: Path, ci: bool = False, base_ref: str | None = None) -> DoctorRepo
     report.checks.append("schema")
     records = _records_on_disk(root, report)
     _ledger_checks(root, cfg, records, report)
+    report.checks.append("decisions")
+    for problem in adr.load(Store(root))[1]:  # a warning: a decision enforces nothing (ADR-20261225-b4e7)
+        report.add("warning", "decisions", f"{problem}. Repair the file, or restore it from git")
     if ci:
         ref = base_ref or default_base()
         base = _forward_only(root, ref, records, report)

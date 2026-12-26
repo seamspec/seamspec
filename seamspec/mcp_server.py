@@ -206,6 +206,8 @@ def get_constraints(files: list[str], roots: SessionRoots = None) -> dict[str, A
         out["summary"] = cs.render() or "No SeamSpec rules or dead ends apply to these files."
         linked = {i.adr_id for i in cs.locked + cs.proposed if i.adr_id}
         out["adrs"] = _adr_summaries(svc, cs.files, linked)
+        if problems := adr.load(svc.store)[1]:  # one of them may apply to these files
+            out["unreadable_decisions"] = problems
         out["runners"] = _runner_hints(svc, cs.files)
         if plans := braindump.planned_payload(svc.store, svc.cfg.braindump.path, svc.cfg.braindump.marker):
             out["planned"] = plans
@@ -426,8 +428,10 @@ def adr_text(adr_id: str) -> str:
         record = adr.get(Services.discover().store, adr_id)
     except (RootNotFound, ConfigError) as exc:
         return f"Not a SeamSpec project: {exc}"
-    except (KeyError, adr.AdrError):
+    except KeyError:
         return f"No decision record {adr_id}."
+    except adr.AdrError as exc:
+        return f"The decision record can't be read: {exc}"
     assert record.path is not None
     return record.path.read_text(encoding="utf-8")
 

@@ -702,6 +702,20 @@ def _put_back(store: Store, before: dict[Path, bytes | None], journal_size: int,
             exc.add_note(f"{path.relative_to(store.root).as_posix()} could not be put back as it was ({err}).")
 
 
+def _decision_follows(store: Store, inv: Invariant, status: adr.AdrStatus) -> dict[str, str]:
+    """Give the rule's linked decision its new status. The rule is already decided and saved, so a decision
+    that can't be read or written is reported, not raised (ADR-20261225-b4e7)."""
+    if not inv.adr_id:
+        return {}
+    try:
+        adr.set_status(store, inv.adr_id, status)
+    except KeyError:
+        return {}
+    except (adr.AdrError, OSError) as exc:
+        return {"decision_problem": f"its decision {inv.adr_id} wasn't marked {status}: {exc}"}
+    return {}
+
+
 def reject(
     store: Store,
     cfg: Config,
@@ -731,10 +745,7 @@ def reject(
     )
     store.save(Invariant.model_validate(rejected.model_dump()))
     journal.append(store, inv.id, "PROPOSED", "REJECTED", who, via, client)
-    if inv.adr_id:
-        with contextlib.suppress(KeyError):
-            adr.set_status(store, inv.adr_id, "REJECTED")
-    out: dict[str, Any] = {"id": inv_id, "status": "REJECTED"}
+    out: dict[str, Any] = {"id": inv_id, "status": "REJECTED", **_decision_follows(store, inv, "REJECTED")}
     if as_dead_end:
         out["dead_end"] = log_dead_end(
             store,
@@ -797,10 +808,8 @@ def supersede(
         store.save(Invariant.model_validate(retired.model_dump()))
         journal.append(store, inv.id, "LOCKED", "SUPERSEDED", who, via, client)
         requests.clear(store, inv_id)
-        if inv.adr_id:
-            with contextlib.suppress(KeyError):
-                adr.set_status(store, inv.adr_id, "SUPERSEDED")
-        return {"id": inv_id, "status": "SUPERSEDED", "superseded_by": replacement_id}
+        follows = _decision_follows(store, inv, "SUPERSEDED")
+        return {"id": inv_id, "status": "SUPERSEDED", "superseded_by": replacement_id, **follows}
 
 
 def set_critical(
