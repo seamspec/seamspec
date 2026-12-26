@@ -38,6 +38,7 @@ from .redgreen import LINKED, applied_marker, editable_install, shim_runner, sta
 
 LEDGER = ".seamspec"
 LOCAL = ".local"
+DECISIONS = "adrs"
 
 
 class SnapshotError(Exception):
@@ -182,12 +183,13 @@ def _stays_inside(link: str, folder: str, top: str) -> bool:
 
 
 def _overlay_ledger(root: Path, snap_root: Path) -> None:
-    """`.seamspec/` from disk, without `.local/` and `__pycache__`, links kept as links."""
+    """`.seamspec/` from disk, without `.local/`, `__pycache__` and the decisions, links kept as links. No test
+    run reads a decision, so one that can't be copied blocks no commit (ADR-20261226-5d07)."""
     ledger = root / LEDGER
     _place(ledger, snap_root, LEDGER)
     for dirpath, dirnames, filenames in os.walk(ledger):  # links to folders are listed, not followed
         here = Path(dirpath)
-        dirnames[:] = [d for d in dirnames if d != "__pycache__" and not (d == LOCAL and here == ledger)]
+        dirnames[:] = [d for d in dirnames if d != "__pycache__" and not (d in (LOCAL, DECISIONS) and here == ledger)]
         for name in [*dirnames, *filenames]:
             _place(here / name, snap_root, (here / name).relative_to(root).as_posix())
         dirnames[:] = [d for d in dirnames if not (here / d).is_symlink()]

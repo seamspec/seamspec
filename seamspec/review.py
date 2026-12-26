@@ -158,7 +158,7 @@ def _show_linked_decision(store: Store, path: Path, full: bool) -> str:
     try:
         data = path.read_bytes()
         sha = sha256_bytes(data)
-        record = adr.parse(adr.decode(data), path)
+        record = adr.read(store, path, data)
     except (OSError, UnicodeError, adr.AdrError) as exc:
         typer.echo(_style(f"  ! the decision accepted with this rule can't be read: {exc}", bold=True))
         return sha
