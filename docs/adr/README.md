@@ -119,5 +119,6 @@ Same as SeamSpec's own ADRs (SPEC §10.3), so these can move into `.seamspec/adr
 | [ADR-20261208-e4a1](ADR-20261208-e4a1-review-shows-the-lines-that-reach-outside.md) | A test that reaches outside shows those lines on its card, not the whole test | ACCEPTED |
 | [ADR-20261223-119f](ADR-20261223-119f-small-fixes-say-what-was-checked.md) | An interrupted approval is undone, and messages say what was really checked | ACCEPTED |
 | [ADR-20261225-6c0e](ADR-20261225-6c0e-an-approval-applies-to-what-was-shown.md) | A decision in the terminal applies only to what the person was shown | ACCEPTED |
+| [ADR-20261225-9e41](ADR-20261225-9e41-every-python-of-a-run-imports-the-right-code.md) | Every Python of a check imports the code being checked, xdist workers included | ACCEPTED |
 | [ADR-20261225-b4e7](ADR-20261225-b4e7-a-damaged-decision-stops-nothing.md) | A decision file that can't be read is reported and stops nothing else | ACCEPTED |
 | [ADR-20261226-5d07](ADR-20261226-5d07-a-decisions-id-matches-its-file-name.md) | A decision's file name gives its id, and only one file has it | ACCEPTED |

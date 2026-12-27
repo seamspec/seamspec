@@ -12,9 +12,10 @@ tests there.
   `.seamspec/` (vitest's `tests/seamspec/`). Tracked files of either whose staged copy differs from
   disk are refused before anything runs, so a commit can't record a ledger the gate didn't check.
   Untracked ones (a rule approved but not staged yet) still apply.
-- **Environments**: the copy links the project's `.venv` / `venv` / `node_modules`, and a Python
-  runner starts through red-green's start-script copy (§11.4), which points imports inside the
-  repository at the copy, so an editable install can't hand the run the working tree's code. With an
+- **Environments**: the copy links the project's `node_modules` and gets a stand-in for its `.venv` /
+  `venv` (`venvcopy`, §11.4), whose Python points imports inside the repository at the copy, in the
+  runner and in every Python it starts, so an editable install can't hand the run the working tree's
+  code (ADR-20261225-9e41). With an
   editable install, every runner that runs needs its own proof that its redirect ran, unless it is
   known not to start Python (Node). Where that can't be had, the gate can't tell what the commit
   contains: it fails closed and says how to commit anyway. A commit that runs no rules needs none
@@ -32,6 +33,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from . import venvcopy
 from .config import Config
 from .models import Invariant
 from .redgreen import LINKED, applied_marker, editable_install, shim_runner, starts_without_python
@@ -208,23 +210,21 @@ def _prepare(root: Path, cfg: Config, top: Path, prefix: str, tmp: Path, harness
     for rel in harnesses:  # a rule's test approved but not staged yet applies here too
         if (root / rel).is_file() or (root / rel).is_symlink():
             _place(root / rel, snap_root, rel)
-    for name in LINKED:
-        src = root / name
-        if src.exists() and not (snap_root / name).exists():
-            (snap_root / name).symlink_to(src.resolve(), target_is_directory=True)
     shims = tmp / "bin"
+    venvcopy.link_or_copy(root, snap_root, LINKED, shims, top, copy)
     evidence: dict[str, str] = {}
+    first_on_path: list[str] = []
     no_python: set[str] = set()
     for name in cfg.runners:
-        if script := shim_runner(cfg, name, snap_root, shims, top, copy):
-            evidence[name] = applied_marker(script)
+        if shim := shim_runner(cfg, name, snap_root, shims, top, copy):
+            first_on_path += [p for p in shim.first_on_path if p not in first_on_path]
+            if shim.covered:
+                evidence[name] = applied_marker(shim.script)
         elif starts_without_python(cfg, name, snap_root, top, root):
             no_python.add(name)
     must_redirect = editable_install(root, top, os.environ)
-    redirected = bool(evidence)
-    return Snapshot(
-        snap_root, shims, redirected, must_redirect, [str(shims)] if redirected else [], evidence, no_python
-    )
+    redirected = bool(first_on_path)
+    return Snapshot(snap_root, shims, redirected, must_redirect, first_on_path, evidence, no_python)
 
 
 EDITABLE = (

@@ -102,6 +102,13 @@ Approved rules are **locked**: their test can't be quietly edited, skipped or em
 | `seamspec critical <id>` | Mark a rule critical, so the agent always sees it in full |
 | `seamspec doctor` | Check the setup |
 
+**When the rules take too long to run,** run them in parallel. All approved rules together have `timeout_seconds` (120 by default, in `.seamspec/config.toml`) to finish. For Python:
+1. add [pytest-xdist](https://pypi.org/project/pytest-xdist/) to the project's dev dependencies (for example `uv add --dev pytest-xdist`), so CI and your teammates have it too;
+2. in `.seamspec/config.toml`, add `"-n", "auto"` to `cmd` under `[runners.pytest]`, after `"pytest"`;
+3. run `seamspec trust`, then `seamspec verify`. Everyone else on the project runs `seamspec trust` once too, because the command changed.
+
+Tests that run side by side must not share a file, a port or a database, or they fail at random. If only the tests within one rule share something, add `"--dist", "loadfile"` as well: it keeps each rule's tests together, one after another.
+
 **In the agent:** `/seamspec:lock`, `/seamspec:dead-end`, `/seamspec:supersede`, `/seamspec:explain`, `/seamspec:drain`, `/seamspec:status`. In other editors, they're `/seamspec-lock` and so on. Plain words work too: "protect this", "that didn't work", "sort my braindump".
 
 ## 6. For teams
@@ -164,6 +171,7 @@ A captured rule follows what was said. If you said `max_attempts=5`, the rule ma
 | Nothing happens when the agent finishes, in VS Code | Make sure the folder is trusted, and that your chat is a **Copilot** or **Local** agent session (both read `.github/hooks/seamspec.json`) |
 | An editor still behaves as before setup | Restart the `seamspec` server in its MCP settings, or reload the window, and start a new chat |
 | A commit is refused although your files look fine | The check tests what is **staged**. If you fixed something after `git add`, stage it again |
+| "Timed out after …s; the runner and its child processes were stopped" | A test hangs, or the rules take too long together: run them in parallel (section 5) or raise `timeout_seconds` |
 | `seamspec doctor` warns about `pythonpath` | Your pytest settings add a folder (e.g. `src`) that SeamSpec's `.seamspec/pytest.ini` doesn't. Add it there as `../src` and confirm the change in `seamspec review` |
 
 ## 10. Turning it off

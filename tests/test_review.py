@@ -281,7 +281,8 @@ def test_a_copied_runner_that_never_started_is_not_trusted(
     editable_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """If the copy was made but its first lines never ran, a failing HEAD run says nothing about the test."""
-    monkeypatch.setattr(redgreen, "shim_runner", lambda *args: True)  # claims a copy; none exists, none runs
+    shim = redgreen.Shim("pytest", (), True)  # claims a copy; none exists, none runs
+    monkeypatch.setattr(redgreen, "shim_runner", lambda *args: shim)
     inv_id = propose(editable_repo, code=WIDGET_TEST, assertion="triple(n) returns three times n.")["id"]
     result = check(editable_repo, inv_id)
     assert result.verdict == "n/a" and "couldn't be started" in result.detail
