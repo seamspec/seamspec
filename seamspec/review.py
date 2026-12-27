@@ -153,20 +153,19 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None, fu
 
 
 def _show_linked_decision(store: Store, path: Path, full: bool) -> str:
-    """Approving the rule accepts this decision too, so it is on the rule's card. Returns the hash of what was read."""
-    sha = lifecycle.UNREADABLE
+    """Approving the rule accepts this decision too, so it is on the rule's card. Returns the hash of what was
+    read, or UNREADABLE when it wasn't shown (as `lifecycle.decision_state`)."""
     try:
         data = path.read_bytes()
-        sha = sha256_bytes(data)
-        record = adr.parse(adr.decode(data), path)
+        record = adr.read(store, path, data)
     except (OSError, UnicodeError, adr.AdrError) as exc:
         typer.echo(_style(f"  ! the decision accepted with this rule can't be read: {exc}", bold=True))
-        return sha
+        return lifecycle.UNREADABLE
     typer.echo(f"  Decision: {record.id} · {record.title} (accepted with this rule)")
     typer.echo(f"          For the entire decision refer to: {_rel(store, path)}")
     if full:
         _show_decision_text(record)
-    return sha
+    return sha256_bytes(data)
 
 
 def _show_decision_text(record: adr.Adr) -> None:

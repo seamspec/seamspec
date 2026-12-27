@@ -457,12 +457,29 @@ def _sha(path: Path | None) -> str | None:
     return None if data is None else sha256_bytes(data)
 
 
+def decision_state(store: Store, inv: Invariant) -> tuple[str | None, str | None]:
+    """The hash of the file of the decision accepted with `inv` (None: there is none), and why it can't be read,
+    if so. The hash is then UNREADABLE whatever the file holds: the person was shown neither title nor text, so
+    once it can be read it counts as changed (ADR-20261226-5d07)."""
+    path = linked_decision(store, inv)
+    if path is None:
+        return None, None
+    try:
+        data = path.read_bytes()
+        adr.read(store, path, data)
+    except OSError as exc:
+        return UNREADABLE, f"{path.relative_to(store.root).as_posix()}: {exc.strerror or exc}"
+    except adr.AdrError as exc:
+        return UNREADABLE, str(exc)
+    return sha256_bytes(data), None
+
+
 def on_disk(store: Store, inv_id: str, shown: Shown | None = None) -> Shown:
     """The rule, its test, any request to retire it and any decision accepted with it, as they are now, to
     compare with what was `shown`."""
     inv = _get_inv(store, inv_id, shown)
     test = store.root / inv.verification.harness_path
-    return Shown(inv, _sha(test), requests.get(store, inv_id), _sha(linked_decision(store, inv)))
+    return Shown(inv, _sha(test), requests.get(store, inv_id), decision_state(store, inv)[0])
 
 
 def check_shown(store: Store, inv_id: str, shown: Shown | None) -> Shown:
@@ -511,9 +528,11 @@ def approve(
         raise ApprovalError(f"{inv_id} is {inv.status.value}, not PROPOSED")
     if shown and shown.invariant != inv:
         raise ApprovalError(_changed_since(inv_id))
-    decision_sha = _sha(linked_decision(store, inv))
+    decision_sha, problem = decision_state(store, inv)
     if shown and shown.decision_sha256 != decision_sha:
         raise ApprovalError(_changed_since(f"{inv_id}: the decision accepted with it"))
+    if problem:  # before its test runs: it couldn't be approved anyway
+        raise ApprovalError(f"{inv_id} was not approved: {problem}")
     runner = cfg.runners.get(inv.verification.runner)
     if runner is None:
         raise ApprovalError(f"{inv_id} uses unknown runner {inv.verification.runner!r}")
@@ -637,9 +656,10 @@ def _lock(
         if sha256_file(final) != harness_sha:  # else the hash below would lock code that never ran
             raise ApprovalError(f"{inv.id}: its test file was edited while it was running; review it again.")
         decision = linked_decision(store, inv)
-        text = _bytes(decision) if decision else None  # read once: what is compared is what is accepted
+        text = decision.read_bytes() if decision else None  # read once: what is compared is what is accepted
         if (None if text is None else sha256_bytes(text)) != decision_sha:
             raise ApprovalError(f"{inv.id}: its decision was changed while its test was running; review it again.")
+        record = adr.read(store, decision, text) if decision else None
         if verifier.current_fingerprints(store.root, cfg) != prints:
             raise ApprovalError(f"runner config changed while {inv.id}'s test was running; review it again.")
         if replaces:
@@ -658,13 +678,13 @@ def _lock(
         locked = Invariant.model_validate(locked.model_dump())
         prints_file = store.root / verifier.FINGERPRINTS_REL
         before = {prints_file: _bytes(prints_file)}
-        if decision and text is not None:
+        if decision:
             before[decision] = text
         journal_size = journal.size(store)
         try:
             verifier.confirm_fingerprints(store, prints)
-            if decision and text is not None:
-                adr.mark(store, adr.parse(adr.decode(text), decision), "ACCEPTED")
+            if record:
+                adr.mark(store, record, "ACCEPTED")
             journal.append(store, staged.id, "PROPOSED", "LOCKED", who, via, client)
             store.save(locked)
         except BaseException as exc:

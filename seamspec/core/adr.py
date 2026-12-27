@@ -20,6 +20,7 @@ from .store import Store, atomic_write
 
 AdrStatus = Literal["PROPOSED", "ACCEPTED", "SUPERSEDED", "REJECTED"]
 ADR_ID_RE = re.compile(r"^ADR-[0-9]{8}-[a-f0-9]{4}$")
+NAME_RE = re.compile(r"(ADR-[0-9]{8}-[a-f0-9]{4})[-.]")
 # What git leaves in a file with an unresolved merge. Not `=======`: it also underlines a Markdown heading.
 CONFLICT = re.compile(r"^(<{7}|>{7}) ", re.MULTILINE)
 FIELDS = ("id", "title", "status", "date", "scopes", "invariants", "supersedes", "superseded_by")
@@ -94,6 +95,7 @@ def _parse_value(raw: str):
 
 
 def parse(text: str, path: Path | None = None) -> Adr:
+    text = text.removeprefix("\ufeff")  # the byte order mark some editors add
     if CONFLICT.search(text):
         raise AdrError(f"{path}: unresolved merge conflict")
     if not text.startswith("---\n"):
@@ -137,14 +139,26 @@ def decode(data: bytes) -> str:
     return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
 
 
-def _read(store: Store, path: Path) -> Adr:
-    """AdrError naming the file, relative to the project, for anything that keeps it from being read."""
+def read(store: Store, path: Path, data: bytes | None = None, same_id: list[str] | None = None) -> Adr:
+    """The decision in the file `path`, or in `data` when the caller has read it already. AdrError naming the
+    file, relative to the project, for anything that keeps it from being read, or that leaves open which
+    decision it is: a decision is looked up by its file name, so that has to give the id inside, and only one
+    file may have it (ADR-20261226-5d07). `same_id`: the files whose name gives this file's id, when the caller
+    has listed the folder; otherwise it is listed here, as it is now."""
     rel = path.relative_to(store.root)
     try:
-        record = parse(path.read_text(encoding="utf-8"), rel)
+        record = parse(decode(path.read_bytes() if data is None else data), rel)
     except (OSError, UnicodeError) as exc:
         reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
         raise AdrError(f"{rel.as_posix()}: {reason}") from exc
+    if not path.name.startswith(f"{record.id}-"):
+        raise AdrError(f"{rel.as_posix()}: the id in it is {record.id}, so its name must start with `{record.id}-`")
+    names = [p.name for p in _files(store, record.id)] if same_id is None else same_id
+    if others := [name for name in names if name != path.name]:
+        raise AdrError(
+            f"{rel.as_posix()}: {', '.join(others)} has the same id. Delete one, or give it a new id in its name "
+            "and in its text"
+        )
     record.path = path
     return record
 
@@ -155,9 +169,13 @@ def load(store: Store) -> tuple[list[Adr], list[str]]:
     records: list[Adr] = []
     problems: list[str] = []
     folder = _folder(store)
-    for path in sorted(folder.glob("ADR-*.md")) if folder.is_dir() else []:
+    paths = sorted(folder.glob("ADR-*.md")) if folder.is_dir() else []
+    by_id: dict[str | None, list[str]] = {}  # the folder is listed once, not again for each decision
+    for path in paths:
+        by_id.setdefault(_id_in_name(path), []).append(path.name)
+    for path in paths:
         try:
-            records.append(_read(store, path))
+            records.append(read(store, path, same_id=by_id[_id_in_name(path)]))
         except AdrError as exc:
             problems.append(str(exc))
     return records, problems
@@ -172,14 +190,24 @@ def get(store: Store, adr_id: str) -> Adr:
     path = path_for(store, adr_id)
     if path is None:
         raise KeyError(adr_id)
-    return _read(store, path)
+    return read(store, path)
 
 
 def path_for(store: Store, adr_id: str) -> Path | None:
-    """The decision's file, readable or not; None when there is none."""
+    """The decision's file, readable or not; None when there is none. With several, `read` refuses each."""
+    return next(iter(_files(store, adr_id)), None)
+
+
+def _files(store: Store, adr_id: str) -> list[Path]:
+    """The files whose name gives this id, one without a title after it (`<id>.md`) included."""
     if not ADR_ID_RE.match(adr_id):
-        return None
-    return next(iter(_folder(store).glob(f"{adr_id}-*.md")), None)
+        return []
+    return sorted(p for p in _folder(store).glob(f"{adr_id}*.md") if _id_in_name(p) == adr_id)
+
+
+def _id_in_name(path: Path) -> str | None:
+    found = NAME_RE.match(path.name)
+    return found[1] if found else None
 
 
 def create(

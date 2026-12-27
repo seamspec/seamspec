@@ -2,12 +2,13 @@
 
 The single place to see where the SeamSpec build stands. **Read this first** when picking up the work.
 
-**Last updated:** 2026-12-25 · **Current:** v0.1 · **0.1.3 published on PyPI** (2026-12-08); next, 0.1.4 (the `init` fixes found through SWERepo), then v0.2
+**Last updated:** 2026-12-26 · **Current:** v0.1 · **0.1.3 published on PyPI** (2026-12-08); next, 0.1.4 (the `init` fixes found through SWERepo), then v0.2
 
 ## Done
 
 | Date | What | Where |
 |---|---|---|
+| 2026-12-26 | **A decision's file name gives its id** (PR `fix/decision-file-names`, ADR-20261226-5d07; for 0.1.4). From Gemini's review of #134, done after the merge: a decision copied or renamed by hand was counted by `status` but not found by `review`, and with two files under one id, approving a rule accepted either one. Both are now reported as damaged. The commit check no longer copies decisions, and a byte order mark is ignored. | `seamspec/core/adr.py`, `seamspec/core/lifecycle.py`, `seamspec/core/snapshot.py`, `seamspec/review.py` |
 | 2026-12-25 | **A damaged decision file stops nothing else** (PR `fix/damaged-decision-file`, ADR-20261225-b4e7; for 0.1.4). From Gemini's last review of 0.1.4: one file in `.seamspec/adrs/` that can't be read ended `status` and `review` in a traceback, and the agent couldn't propose or read the rules. It is now named wherever decisions are listed, and `doctor` warns. | `seamspec/core/adr.py`, `seamspec/core/lifecycle.py`, `seamspec/core/doctor.py`, `seamspec/review.py`, `seamspec/brief.py`, `seamspec/mcp_server.py`, `seamspec/cli.py` |
 | 2026-12-25 | **An approval applies to what was shown** (PR `fix/approve-what-was-shown`, ADR-20261225-6c0e; for 0.1.4). Found while answering Copilot's review of #132: in the terminal, a test edited while the person read its card was locked unseen (also in 0.1.3). `review`, `approve` and `supersede` now refuse if the rule, its test or the agent's request changed since it was shown, and `review` won't accept a changed decision. From Gemini's review: the card names the decision accepted with a rule, items are read again right before they are shown, and the chat review compares the whole record. | `seamspec/core/lifecycle.py`, `seamspec/review.py`, `seamspec/cli.py`, `seamspec/chat_review.py` |
 | 2026-12-23 | **Five small fixes** (PR `fix/small-fixes-0-1-4`, ADR-20261223-119f; for 0.1.4), from a peer review of `main` and the 0.1.3 rehearsal. Ctrl-C while approving puts the test back and stops it; unreadable fingerprints give a message, not a traceback; `status` says how many rules the last verify covered; Cursor's `loop_limit` follows `verify.max_stop_retries`; no wrong "not a git repository" note in a subfolder. | `seamspec/core/lifecycle.py`, `seamspec/core/verifier.py`, `seamspec/core/doctor.py`, `seamspec/installers/hosts.py`, `seamspec/cli.py` |
