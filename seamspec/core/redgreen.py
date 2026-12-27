@@ -12,10 +12,11 @@ which a fresh worktree doesn't have. The worktree is always removed afterwards.
 The HEAD run must import HEAD's code. A project installed in editable mode (`uv sync`,
 `pip install -e`) has its virtualenv point at the *working tree*, so the linked `.venv` would hand
 the HEAD run today's code and the answer would be a false "no" (dogfooding finding,
-ADR-20261011-3c7e). So the HEAD run starts the runner through a copy of its start script that first
-points every import path inside the repository at the worktree. Only PATH is used for that, never a
-new environment variable (§12.4.7). Where that can't be done and an editable install is present,
-the answer is "n/a", never a guess.
+ADR-20261011-3c7e). So the worktree gets a stand-in for the virtualenv (`venvcopy`) whose Python points
+every import path inside the repository at the worktree when it starts, in the runner and in every
+Python it starts (ADR-20261225-9e41); the runner's own start script does the same again and leaves a
+file as proof. Only PATH is used for that, never a new environment variable (§12.4.7). Where that
+can't be done and an editable install is present, the answer is "n/a", never a guess.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from . import verifier
+from . import venvcopy, verifier
 from .config import Config
 from .hashing import sha256_bytes
 from .lifecycle import LifecycleError, harness_in_place
@@ -134,31 +135,31 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
         if added is None or added.returncode != 0:
             return RedGreen("n/a", "couldn't create a temporary worktree of HEAD")
         wt_root = wt / prefix.stdout.strip()
+        top = _git(root, "rev-parse", "--show-toplevel")
+        top_dir = Path(top.stdout.strip()) if top is not None and top.returncode == 0 else root
+        shims = tmp / "bin"
         try:
             wt_root.mkdir(parents=True, exist_ok=True)
-            _prepare(root, wt_root, cfg, inv, code)
+            _prepare(root, wt_root, cfg, inv, code, shims, top_dir, wt)
         except OSError as exc:  # e.g. symlinks not allowed (Windows), permissions
             return RedGreen("n/a", f"couldn't prepare the HEAD copy: {exc}")
         runner = cfg.runners[inv.verification.runner]
         staged_head = inv.model_copy(
             update={"verification": inv.verification.model_copy(update={"harness_path": runner.harness_path(inv.id)})}
         )
-        top = _git(root, "rev-parse", "--show-toplevel")
-        top_dir = Path(top.stdout.strip()) if top is not None and top.returncode == 0 else root
-        shims = tmp / "bin"
         try:
-            redirected = shim_runner(cfg, inv.verification.runner, wt_root, shims, top_dir, wt)
+            shim = shim_runner(cfg, inv.verification.runner, wt_root, shims, top_dir, wt)
             before = verifier.run(
-                wt_root, cfg, [staged_head], fingerprints=prints, first_on_path=[str(shims)] if redirected else ()
+                wt_root, cfg, [staged_head], fingerprints=prints, first_on_path=shim.first_on_path if shim else ()
             )
         except OSError as exc:
             return RedGreen("n/a", f"couldn't run the test against HEAD: {exc}")
-        applied = (shims / APPLIED).exists()
-        if redirected and not applied:
+        if shim and not (shims / APPLIED).exists():
             # The copied start script didn't get through its first lines, so a failure here says
             # nothing about the test. Never read that as "fails without your change".
             return RedGreen("n/a", "the test runner couldn't be started for the last commit's code")
-        if editable_install(root, top_dir, os.environ) and not applied:
+        proved = shim and shim.covered and (shims / applied_marker(shim.script)).exists()
+        if editable_install(root, top_dir, os.environ) and not proved:
             return RedGreen("n/a", "this project is installed in editable mode, and the test couldn't be pointed at "
                             "the last commit's code")  # fmt: skip
     finally:
@@ -166,7 +167,7 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
         shutil.rmtree(tmp, ignore_errors=True)
         _git(root, "worktree", "prune")
 
-    if not _ran_tests(before):
+    if not _ran_tests(before) or any(r.no_report for r in before.results):  # stopped before any test, say
         return RedGreen("n/a", "the test couldn't run against HEAD")
     if before.passed:
         return RedGreen("no", "it passes on HEAD too: fine if it protects behavior that already existed")
@@ -192,7 +193,9 @@ def _cut(text: str) -> str:
     return text if len(text) <= ON_HEAD_MAX else text[: ON_HEAD_MAX - 1].rstrip() + "…"
 
 
-def _prepare(root: Path, wt_root: Path, cfg: Config, inv: Invariant, code: bytes) -> None:
+def _prepare(
+    root: Path, wt_root: Path, cfg: Config, inv: Invariant, code: bytes, shims: Path, top: Path, wt: Path
+) -> None:
     """Give the HEAD worktree today's SeamSpec settings, the proposed test and the project's envs."""
     files = [CONFIG_REL.as_posix(), *(rel for r in cfg.runners.values() for rel in r.config_files)]
     for rel in files:
@@ -205,10 +208,7 @@ def _prepare(root: Path, wt_root: Path, cfg: Config, inv: Invariant, code: bytes
     dst = wt_root / runner.harness_path(inv.id)
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(code)
-    for name in LINKED:
-        src = root / name
-        if src.exists() and not (wt_root / name).exists():
-            (wt_root / name).symlink_to(src.resolve(), target_is_directory=True)
+    venvcopy.link_or_copy(root, wt_root, LINKED, shims, top, wt)
 
 
 # --- the HEAD run imports HEAD's code ---------------------------------------------------------------
@@ -222,43 +222,20 @@ def applied_marker(script: str) -> str:
     return f"{APPLIED}.{script}"
 
 
-# Runs first in the runner's start script. It moves every import path inside the repository to the
-# same place in the HEAD worktree: sys.path entries (a `.pth` editable install, PYTHONPATH) and the
-# tables of import-hook editable installs (`__editable__*` modules). The interpreter's own folders
-# are left alone, since a virtualenv usually sits inside the repository.
-_REDIRECT = """\
-def _redirect():
-    import os, sys
-    src, dst, here = {src!r}, {dst!r}, {here!r}
-    own = [os.path.normcase(os.path.realpath(p)) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix)]
-    inside = os.path.normcase(src)
-    def move(path):
-        if not isinstance(path, str) or not path:
-            return path
-        real = os.path.realpath(path)
-        key = os.path.normcase(real)
-        if any(key == o or key.startswith(o + os.sep) for o in own):
-            return path
-        if key == inside or key.startswith(inside + os.sep):
-            return dst + real[len(src):]
-        return path
-    sys.path[:] = [move(p) for p in sys.path]
-    for name, module in list(sys.modules.items()):
-        if name.startswith("__editable__"):
-            for attr in ("MAPPING", "NAMESPACES"):
-                table = getattr(module, attr, None)
-                if isinstance(table, dict):
-                    for k, v in list(table.items()):
-                        table[k] = [move(x) for x in v] if isinstance(v, list) else move(v)
-    sys.path_importer_cache.clear()
-    for marker in ({applied!r}, {mine!r}):
-        try:
-            open(os.path.join(here, marker), "w").close()
-        except OSError:
-            pass
-_redirect()
-del _redirect
-"""
+# A start script that runs the tests in its own process. Another one (poetry, a wrapper that starts the real
+# pytest) may hand them to a Python nobody redirected, so its run proves nothing.
+RUNS_TESTS = re.compile(
+    r"^\s*(?:from|import)\s+(?:_?pytest|coverage)\b|load_entry_point\(\s*['\"](?:pytest|coverage)\b", re.MULTILINE
+)
+
+
+@dataclass(frozen=True)
+class Shim:
+    """How a runner is started so that it imports the copy's code."""
+
+    script: str  # the file name of the start-script copy
+    first_on_path: tuple[str, ...]
+    covered: bool  # every Python process of the run is redirected, not only the first
 
 
 def _start_script(cfg: Config, name: str, wt_root: Path) -> Path | None:
@@ -276,15 +253,27 @@ def _start_script(cfg: Config, name: str, wt_root: Path) -> Path | None:
     return Path(found) if found is not None else None
 
 
-def shim_runner(cfg: Config, name: str, wt_root: Path, shims: Path, top: Path, wt: Path) -> str | None:
-    """Write a copy of runner `name`'s start script that redirects imports first, and return its file
-    name. None when the runner isn't started from a Python script SeamSpec can copy (a path, a binary,
-    a Windows launcher)."""
+def shim_runner(cfg: Config, name: str, wt_root: Path, shims: Path, top: Path, wt: Path) -> Shim | None:
+    """Write a copy of runner `name`'s start script that redirects imports first, started by the stand-in for its
+    virtualenv, so that every Python it starts is redirected too (`venvcopy`). None when the runner isn't started
+    from a Python script SeamSpec can copy (a path, a binary, a Windows launcher)."""
     command = cfg.runners[name].cmd[0]
     if "/" in command or os.sep in command:
         return None  # started by its path, so a copy first on PATH wouldn't be used
     script = _start_script(cfg, name, wt_root)
-    return script.name if script is not None and write_shim(script, shims, top, wt) else None
+    if script is None:
+        return None
+    if (venv := venvcopy.for_command(script, shims, top, wt)) is None:
+        return Shim(script.name, (str(shims),), False) if write_shim(script, shims, top, wt) else None
+    real, stand_in = venv
+    source = stand_in / "bin" / Path(os.path.realpath(script)).name  # a link may have another name
+    if not write_shim(source, shims, top, wt, real, stand_in, script.name):
+        return None
+    env = verifier.runner_env(wt_root, cfg, cfg.runners[name], wt_root / verifier.REPORTS_REL / f"{name}.xml")
+    path, complete = venvcopy.on_path(env.get("PATH", ""), wt_root, shims, top, wt)
+    runs_tests = RUNS_TESTS.search(source.read_text(encoding="utf-8")) is not None
+    covered = runs_tests and complete and not venvcopy.linked_without_stand_in(wt_root)
+    return Shim(script.name, (str(shims), *path), covered)
 
 
 def starts_without_python(cfg: Config, name: str, wt_root: Path, top: Path, root: Path | None = None) -> bool:
@@ -326,9 +315,20 @@ def _interpreter(first: bytes) -> str:
     return ""
 
 
-def write_shim(script: Path, shims: Path, top: Path, wt: Path) -> bool:
-    """Copy `script` into `shims` with the redirect inserted. False if it isn't a Python start script,
-    or if the copy wouldn't compile: a copy that can't start would look like a failing test."""
+def write_shim(
+    script: Path,
+    shims: Path,
+    top: Path,
+    wt: Path,
+    real: Path | None = None,
+    stand_in: Path | None = None,
+    name: str | None = None,
+) -> bool:
+    """Copy `script` into `shims` with the redirect inserted: again after Python's own start-up, for what that
+    leaves (a project without a virtualenv) and to prove which process ran. With a `stand_in` for the virtualenv
+    `real`, the script's own proof is only written by a process that really runs in it. `name`: what the command
+    is called, if not as the script. False if it isn't a Python start script, or if the copy wouldn't compile: a
+    copy that can't start would look like a failing test."""
     try:
         lines = script.read_text(encoding="utf-8").splitlines(keepends=True)
     except (OSError, UnicodeDecodeError):
@@ -336,13 +336,9 @@ def write_shim(script: Path, shims: Path, top: Path, wt: Path) -> bool:
     at = _insert_at(lines)
     if at is None:
         return False
-    redirect = _REDIRECT.format(
-        src=os.path.realpath(top),
-        dst=os.path.realpath(wt),
-        here=str(shims.resolve()),
-        applied=APPLIED,
-        mine=applied_marker(script.name),
-    )
+    name = name or script.name
+    markers = [(APPLIED, ""), (applied_marker(name), os.path.realpath(stand_in) if stand_in else "")]
+    redirect = venvcopy.redirect(top, wt, shims, markers, keep=[real] if real else [])
     text = "".join(lines[:at]) + redirect + "".join(lines[at:])
     if "python" in lines[0].lower():  # a pure Python script: check the copy before trusting it
         try:
@@ -350,7 +346,7 @@ def write_shim(script: Path, shims: Path, top: Path, wt: Path) -> bool:
         except (SyntaxError, ValueError):
             return False
     shims.mkdir(parents=True, exist_ok=True)
-    target = shims / script.name
+    target = shims / name
     target.write_text(text, encoding="utf-8")
     target.chmod(0o755)
     return True

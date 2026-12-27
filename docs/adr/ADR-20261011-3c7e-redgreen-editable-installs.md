@@ -41,7 +41,7 @@ This is the worst kind of failure for this check. Red-green exists to catch a te
 
 ## Known limits
 
-- Python processes that the test itself starts don't go through the copied script, so they aren't redirected.
+- Python processes that the test itself starts don't go through the copied script, so they aren't redirected. (Lifted by ADR-20261225-9e41.)
 - Windows start scripts are launchers, not text, so an editable install there gives "n/a".
 - JavaScript workspaces whose `node_modules` links point back into the working tree have the same shape of problem. Tests that import through relative paths (SeamSpec's vitest hint) aren't affected; linked workspace packages are not handled yet.
 - A virtualenv that carries its own `sitecustomize` is unaffected, because nothing is added to `sys.path`.
