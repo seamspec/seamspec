@@ -189,7 +189,9 @@ def _overlay_ledger(root: Path, snap_root: Path) -> None:
     _place(ledger, snap_root, LEDGER)
     for dirpath, dirnames, filenames in os.walk(ledger):  # links to folders are listed, not followed
         here = Path(dirpath)
-        dirnames[:] = [d for d in dirnames if d != "__pycache__" and not (d in (LOCAL, DECISIONS) and here == ledger)]
+        left_out = ("__pycache__", LOCAL, DECISIONS) if here == ledger else ("__pycache__",)
+        dirnames[:] = [d for d in dirnames if d not in left_out]
+        filenames = [f for f in filenames if f not in left_out]  # a link to nothing is listed as a file
         for name in [*dirnames, *filenames]:
             _place(here / name, snap_root, (here / name).relative_to(root).as_posix())
         dirnames[:] = [d for d in dirnames if not (here / d).is_symlink()]

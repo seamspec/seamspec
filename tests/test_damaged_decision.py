@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from seamspec import brief, mcp_server
+from seamspec import brief, mcp_server, review
 from seamspec.cli import app
 from seamspec.core import adr, doctor, lifecycle, snapshot
 from seamspec.core.config import load_config
@@ -236,6 +236,74 @@ def test_a_rule_whose_decision_has_a_double_is_not_approved(git_repo: Path, monk
     assert {p: p.read_bytes() for p in before} == before
 
 
+@pytest.mark.parametrize("how", ["copied under the same id", "conflict markers"])
+def test_a_decision_repaired_after_its_card_is_shown_again(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The card says it can't be read, without its title or text. Repaired while the person reads that, it
+    was accepted unseen when the file itself hadn't changed (Copilot, #135)."""
+    monkeypatch.setenv("SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE", "1")
+    store, out = Store(git_repo), propose(git_repo, adr_draft=DRAFT)
+    path = adr.path_for(store, out["adr_id"])
+    assert path is not None
+    good = path.read_bytes()
+    if how == "conflict markers":
+        damage(path, how)
+    else:
+        misfile(path, how)
+    card = review.show_invariant(store, store.get(out["id"]))
+    assert card == lifecycle.on_disk(store, out["id"])  # else an unchanged rule would be refused as changed
+    for other in path.parent.glob("*-another-title.md"):
+        other.unlink()
+    path.write_bytes(good)
+    with pytest.raises(lifecycle.ApprovalError, match="changed after it was shown"):
+        lifecycle.approve(store, load_config(git_repo), out["id"], shown=card)
+    assert store.get(out["id"]).status == InvStatus.PROPOSED and adr.get(store, out["adr_id"]).status == "PROPOSED"
+
+
+def test_a_damaged_decision_is_refused_before_the_test_runs(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE", "1")
+    store, out = Store(git_repo), propose(git_repo, adr_draft=DRAFT)
+    damage(adr.path_for(store, out["adr_id"]), "conflict markers")
+    monkeypatch.setattr(lifecycle.verifier, "run", lambda *a, **k: pytest.fail("the test ran"))
+    with pytest.raises(lifecycle.ApprovalError, match="was not approved: .*unresolved merge conflict"):
+        lifecycle.approve(store, load_config(git_repo), out["id"])
+
+
+def test_a_decision_that_appears_as_a_broken_link_while_the_test_runs(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its bytes were missing, as if there were no decision, so the check for a double was skipped and the
+    rule was locked (Copilot, #135)."""
+    monkeypatch.setenv("SEAMSPEC_ALLOW_NONINTERACTIVE_APPROVE", "1")
+    store, out = Store(git_repo), propose(git_repo, adr_draft=DRAFT)
+    path = adr.path_for(store, out["adr_id"])
+    assert path is not None
+    good = path.read_bytes()
+    path.unlink()
+    real = lifecycle.verifier.run
+
+    def run(*args, **kwargs):
+        path.write_bytes(good)
+        path.with_name(f"{out['adr_id']}-a.md").symlink_to(git_repo / "nowhere")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle.verifier, "run", run)
+    with pytest.raises(lifecycle.ApprovalError):
+        lifecycle.approve(store, load_config(git_repo), out["id"])
+    assert store.get(out["id"]).status == InvStatus.PROPOSED
+
+
+def test_the_folder_is_read_once_to_list_the_decisions(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = Store(git_repo)
+    for n in range(4):
+        adr.create(store, f"Choice {n}", "c", "d", [], scopes=["src/**"])
+    seen: list[str] = []
+    real = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda self, pattern, **k: seen.append(pattern) or real(self, pattern, **k))
+    assert len(adr.load(store)[0]) == 4 and len(seen) == 1
+
+
 def test_a_byte_order_mark_is_not_damage(git_repo: Path) -> None:
     """Some Windows editors add one when they save (Gemini, R18-F03)."""
     store = Store(git_repo)
@@ -246,6 +314,17 @@ def test_a_byte_order_mark_is_not_damage(git_repo: Path) -> None:
     assert [r.title for r in records] == ["Good one"] and not problems
     path.write_bytes(b"\xef\xbb\xbf<<<<<<< HEAD\n" + path.read_bytes()[3:])
     assert "unresolved merge conflict" in adr.load(store)[1][0]
+
+
+def test_a_broken_link_in_place_of_the_decisions_blocks_no_commit(git_repo: Path) -> None:
+    """A link to nothing is listed as a file, not a folder (Copilot, #135)."""
+    folder = git_repo / ".seamspec/adrs"
+    if folder.is_dir():
+        folder.rmdir()
+    folder.symlink_to(git_repo.parent / "nowhere")
+    with snapshot.staged(git_repo, load_config(git_repo), []) as snap:
+        assert (snap.root / ".seamspec/config.toml").is_file()
+        assert not os.path.lexists(snap.root / ".seamspec/adrs")
 
 
 @pytest.mark.parametrize("how", ["no permission", "a link to nothing", "a link to a folder"])

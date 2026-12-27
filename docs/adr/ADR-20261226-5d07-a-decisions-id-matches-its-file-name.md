@@ -23,8 +23,9 @@ The commit check copies `.seamspec/` from disk, decisions included, so an untrac
 
 1. **`adr.read` is the one way to read a decision** (`load`, `get`, the rule's card and the approval itself). It also refuses a file whose name doesn't start with the id inside it and a `-`, and every file whose id another file's name gives too. Neither of two such files is picked: SeamSpec can't know which one is meant. They are reported like any damaged decision, and a rule linked to one isn't approved.
 2. **`<id>.md`, without a title,** counts as that decision's file, so it is reported and its id isn't given out again.
-3. **The commit check doesn't copy decisions from disk.** Its copy has them as they are staged.
-4. **A byte order mark at the start of a decision is ignored.**
+3. **A decision that couldn't be shown counts as not shown.** The rule's card then has neither its title nor its text, so if the decision is repaired while the person reads the card, the approval is refused and the rule has to be reviewed again, even when the file itself didn't change (its double was deleted). While the decision can't be read, the approval is refused before the rule's test runs.
+4. **The commit check doesn't copy decisions from disk.** Its copy has them as they are staged.
+5. **A byte order mark at the start of a decision is ignored.**
 
 ## Enforced Invariants
 
