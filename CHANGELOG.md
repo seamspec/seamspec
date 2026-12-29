@@ -4,7 +4,7 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
-## [0.1.4] - 2026-12-27
+## [0.1.4] - 2026-12-28
 
 The commit check and approvals close gaps, `init` works better with your linters and the Claude Code plugin, and the review screen stays short for more tests.
 
