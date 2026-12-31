@@ -4,6 +4,9 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+- **The source package on PyPI uses the pax archive format**, which PyPI will require for new uploads. Installing SeamSpec is unchanged: `uv tool install seamspec` and `pip install seamspec` take the wheel. Building it from the source package (`--no-binary`) needs a newer uv than 0.9.28.
+
 ## [0.1.4] - 2026-12-28
 
 The commit check and approvals close gaps, `init` works better with your linters and the Claude Code plugin, and the review screen stays short for more tests.
