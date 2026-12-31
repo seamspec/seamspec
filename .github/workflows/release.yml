@@ -20,7 +20,7 @@ jobs:
           fetch-depth: 0  # to check that the tag is on main
       - uses: astral-sh/setup-uv@v6
         with:
-          version: "0.9.28"  # pinned: a newer uv builds a different package (#96); upgrade on purpose
+          version: "0.14.0"  # pinned: a newer uv builds a different package (#96); upgrade on purpose
           python-version: "3.12"
       - run: uv sync --locked
       - name: The tag matches the code, is on main, and has a dated changelog entry
@@ -54,5 +54,5 @@ jobs:
           path: dist/
       - uses: astral-sh/setup-uv@v6
         with:
-          version: "0.9.28"
+          version: "0.14.0"
       - run: uv publish --trusted-publishing always dist/*
