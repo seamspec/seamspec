@@ -2814,7 +2814,7 @@ Revised 2026-10-05 after the peer review: the original v0.1 (three hosts, six ru
 **How progress is tracked** (ADR-20261005-ae6e, ADR-20261005-2565): one GitHub milestone per week above, each with a tracking issue that mirrors its deliverables and exit criteria, plus a committed [`docs/PROGRESS.md`](PROGRESS.md) (done / in progress / next), updated in the same commit as the code. `CLAUDE.md` at the repo root is the entry point for agents picking up the work. From week 2, every change lands through a branch and a pull request (ADR-20261005-d8bc). This spec is kept current as the code evolves; anything that changes or adds to it gets an ADR in `docs/adr/` (moving to `.seamspec/adrs/` when SeamSpec starts governing its own repo in week 3).
 
 > [!IMPORTANT]
-> **Publishing is gated** (ADR-20261005-3adc): nothing goes to PyPI or npm (real releases, pre-releases, placeholder bumps, a future `npx` wrapper) until the owner explicitly confirms that release. No early pre-release is planned. Version 0.1.0 was published on 2026-10-27; 0.1.1 on 2026-11-07; 0.1.2 on 2026-11-21; 0.1.3 on 2026-12-08; 0.1.4 on 2026-12-30 (ADR-20261027-5e17, ADR-20261107-dbf9, ADR-20261119-6b2e, ADR-20261208-5b2e, ADR-20261208-8c3d). A release is published by `.github/workflows/release.yml` when the owner pushes its `v<version>` tag, through PyPI trusted publishing (ADR-20261027-b1a4); until the owner publishes it, try SeamSpec with `uv tool install --force --editable <path-to-repo>`.
+> **Publishing is gated** (ADR-20261005-3adc): nothing goes to PyPI or npm (real releases, pre-releases, placeholder bumps, a future `npx` wrapper) until the owner explicitly confirms that release. No early pre-release is planned. Version 0.1.0 was published on 2026-10-27; 0.1.1 on 2026-11-07; 0.1.2 on 2026-11-21; 0.1.3 on 2026-12-08; 0.1.4 on 2026-12-30; the code now says 0.1.5 (ADR-20261027-5e17, ADR-20261107-dbf9, ADR-20261119-6b2e, ADR-20261208-5b2e, ADR-20261208-8c3d, ADR-20261230-a872). A release is published by `.github/workflows/release.yml` when the owner pushes its `v<version>` tag, through PyPI trusted publishing (ADR-20261027-b1a4); until the owner publishes it, try SeamSpec with `uv tool install --force --editable <path-to-repo>`.
 
 **Added after dogfooding on a real project (2026-10-11, ADR-20261011-0995, ADR-20261011-8013).** Order of work for the rest of v0.1:
 
@@ -2839,6 +2839,10 @@ Found using 0.1.2 on the owner's projects (2026-12-08). `seamspec review` shows 
 ### v0.1.4 — `init` on established projects, and gaps in the commit check and approvals
 
 Found using SeamSpec on the owner's projects and in peer reviews (2026-12-08 to 2026-12-27). `init` keeps the project's linters and formatters out of `.seamspec` (ADR-20261201-7c4e) and knows which Claude Code plugin is installed (ADR-20261201-3f1a). The review card lists the lines of a test that reach outside instead of printing the whole test (ADR-20261208-e4a1). An approval applies only to what the person was shown (ADR-20261225-6c0e). The commit check and red-green test the right code in every Python process of a run (ADR-20261225-9e41). A damaged or misnamed decision file is reported and stops nothing else (ADR-20261225-b4e7, ADR-20261226-5d07). Small fixes: ADR-20261223-119f.
+
+### v0.1.5 — a run without its report (ADR-20261230-a872)
+
+Found in the peer review of the v0.2 presets plan (2026-12-30). Code under test that ended the run with exit code 0 left no report, or only part of one, and rules counted as passed. Only `report = "none"` now goes by the exit code. The release is also the first one built with uv 0.14.0 (ADR-20261230-a708).
 
 ### v0.2 — in this order (ADR-20261107-dbf9, amending ADR-20261011-0995)
 
