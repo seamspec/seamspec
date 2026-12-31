@@ -4,6 +4,15 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-31
+
+One important fix: code that ended the test run early could pass every rule. Please upgrade if you use pytest.
+
+### Upgrading
+- `uv tool upgrade seamspec` (or `uv tool install seamspec@latest` if you installed a pinned version), then rerun `seamspec init` in each project (add `--hosts …` if you use Cursor, VS Code or Antigravity): it offers to move the Claude Code plugin to 0.1.5. Commit what it changes. Restart Claude Code, or run `/reload-plugins`.
+- If you added the CI workflow, change `seamspec==0.1.4` to `seamspec==0.1.5` in `.github/workflows/seamspec.yml`: `init` keeps an existing workflow as it is, and CI has the same gap until you do.
+- Then run `seamspec verify --all` once in each project.
+
 ### Fixed
 - **Code that ends the test process no longer passes every rule.** When code under test stopped the whole run with exit code 0 (for example `os._exit(0)`), pytest wrote no report and SeamSpec took the exit code for a pass: `seamspec verify`, the commit check and CI let the change through, whatever the rules said. This was so in every release up to 0.1.4. A run without its report now fails, and rules that don't touch that code are still told apart. The same goes for a run cut short by `pytest.exit(returncode=0)` after one of a rule's tests had passed. `sys.exit(0)` was already caught. If you wrote your own `cmd` for a runner with `report = "junit"`, it must contain `{report}`; the message says so when it doesn't.
 - A test run that stopped without its results (an option pytest doesn't know, vitest not installed) no longer comes with the advice to fix a regression or supersede the rule: no check failed.
