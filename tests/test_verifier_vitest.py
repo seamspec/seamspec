@@ -62,6 +62,25 @@ def test_vitest_end_to_end_attribution(ts_repo: Path) -> None:
     assert not report.config_failures
 
 
+@pytest.mark.parametrize("end", ["process.exit(0)", "process.reallyExit(0)", 'process.kill(process.pid, "SIGKILL")'])
+def test_vitest_code_that_ends_the_process_is_not_a_pass(ts_repo: Path, end: str) -> None:
+    cfg = load_config(ts_repo)
+    inv = write_locked(ts_repo, cfg, "inv_00000001", PASS, runner="vitest")
+    (ts_repo / "src/queue.ts").write_text(
+        f"export const backoffDelay = (n: number): number => {{ {end}; return 0; }};\n"
+    )
+    report = verifier.run(ts_repo, cfg, [inv])
+    assert not report.passed and report.failing_ids == ["inv_00000001"]
+
+
+def test_a_vitest_test_with_an_empty_name_still_counts(ts_repo: Path) -> None:
+    """Only a missing name means the run was cut short; vitest writes `name=""` for this one."""
+    cfg = load_config(ts_repo)
+    code = PASS.replace('"cap"', '""')
+    assert code != PASS
+    assert verifier.run(ts_repo, cfg, [write_locked(ts_repo, cfg, "inv_00000001", code, runner="vitest")]).passed
+
+
 def test_vitest_passes_with_project_setup_ignored(ts_repo: Path) -> None:
     cfg = load_config(ts_repo)
     inv = write_locked(ts_repo, cfg, "inv_00000001", PASS, runner="vitest")

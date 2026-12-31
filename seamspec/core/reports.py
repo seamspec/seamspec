@@ -44,6 +44,8 @@ def junit(report_path: Path, ids: list[str]) -> Attribution | None:
         return None
     failed: set[str] = set()
     passed: dict[str, int] = defaultdict(int)
+    if any(case.get("name") is None for case in tree.iter("testcase")):
+        return None  # pytest was stopped inside this test and left the rest out (`stopped_early`)
     for case in tree.iter("testcase"):
         where = " ".join(case.get(k, "") for k in ("file", "classname", "name"))
         owners = {i for i in ids if i in where}
@@ -54,6 +56,15 @@ def junit(report_path: Path, ids: list[str]) -> Attribution | None:
                 passed[o] += 1
     empty = {i for i in ids if passed[i] == 0} - failed
     return failed, empty
+
+
+_PYTEST_EXIT = re.compile(r"^(?:\x1b\[[\d;]*m)*!+ _pytest\.outcomes\.Exit\b", re.MULTILINE)
+
+
+def stopped_early(stdout: str) -> bool:
+    """Did `pytest.exit()` end the run? It can do so with exit code 0 and a report of only the tests that ran
+    before it; stopped while a test is torn down, nothing in that report shows it (Gemini, R22-F01)."""
+    return _PYTEST_EXIT.search(stdout) is not None
 
 
 _STACK_LINE = re.compile(r"^\s*(❯|at)\s", re.MULTILINE)  # vitest / node stacks list the deepest frame first

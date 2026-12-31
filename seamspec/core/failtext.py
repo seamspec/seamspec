@@ -18,7 +18,7 @@ from pathlib import Path
 from .models import Invariant
 from .reports import FailedCheck
 from .store import RecordError, Store
-from .verifier import RunnerResult, VerifyReport
+from .verifier import STOPPED, TIMED_OUT, RunnerResult, VerifyReport
 
 SOURCE_MAX = 110
 
@@ -62,13 +62,17 @@ def _rule(store: Store, inv_id: str, body: list[str]) -> list[str]:
     return out
 
 
-def _why_unexplained(result: RunnerResult) -> str:
+def _why_unexplained(result: RunnerResult, inv_id: str) -> str:
+    if inv_id in result.unfinished:
+        return result.unfinished[inv_id]
     if result.incomplete:
         return "not checked: time ran out"
     if result.timed_out:
-        return "its test timed out"
+        return TIMED_OUT
     if result.could_not_run:
         return "its test could not be started"
+    if result.no_report and result.failed_ids is None:  # else `unfinished` says which rules (R22-F05)
+        return STOPPED
     if result.failed_ids is None and len(result.invariant_ids) > 1:
         return f"one or more of these {len(result.invariant_ids)} rules failed; the runner's report doesn't say which"
     return "failed; the runner's report doesn't say where"
@@ -95,7 +99,7 @@ def summary(store: Store, report: VerifyReport) -> tuple[list[str], list[RunnerR
             body = (
                 [ln for check in checks for ln in _check_lines(store.root, inv, check)]
                 if checks
-                else [f"    {_why_unexplained(result)}"]
+                else [f"    {_why_unexplained(result, inv_id)}"]
             )
             lines += _rule(store, inv_id, body)
     return lines[1:], unexplained  # a blank line between rules, none before the first
@@ -106,16 +110,17 @@ REGRESSION_HINT = (
 )
 NOT_STARTED_HINT = (
     "No check failed: the tests stopped with an error before or around their checks (while importing, setting"
-    " up or tearing down), or couldn't be started. Often that's the setup: a missing package, the wrong Python,"
-    " a broken conftest. It can also be code the test imports that was renamed or removed. Fix that, then run"
-    " `seamspec verify` again."
+    " up or tearing down), couldn't be started, or stopped without a complete report. Often that's the setup: a"
+    " missing package, the wrong Python, a broken conftest. It can also be code the test imports that was renamed"
+    " or removed, or that ends the whole run. Fix that, then run `seamspec verify` again."
 )
 
 
 def did_not_start(report: VerifyReport) -> bool:
     """True when rules failed but none of them failed a check: every failing test errored (pytest's
-    <error>) or couldn't be started. Then "Fix the regression" is the wrong advice (SessionWalk
-    dogfooding, ADR-20261105-0576). A timeout, an edited test or a check that failed is never this."""
+    <error>), couldn't be started or left no complete report (R22-F03). Then "Fix the regression" is the wrong
+    advice (SessionWalk dogfooding, ADR-20261105-0576). A timeout, an edited test or a check that
+    failed is never this."""
     if report.integrity_failures or report.config_failures:
         return False
     if any(r.timed_out for r in report.results if not r.passed):  # a Stop deadline marks it incomplete too
@@ -128,7 +133,10 @@ def did_not_start(report: VerifyReport) -> bool:
             continue
         ids = result.failed_ids if result.failed_ids is not None else result.invariant_ids
         checks = [c for i in ids for c in result.checks.get(i, [])]
-        if not ids or not all(result.checks.get(i) for i in ids) or not all(c.errored for c in checks):
+        if TIMED_OUT in result.unfinished.values() or not all(c.errored for c in checks):
+            return False
+        explained = bool(ids) and all(result.checks.get(i) or i in result.unfinished for i in ids)
+        if not (explained or (result.no_report and result.failed_ids is None)):
             return False
     return True
 

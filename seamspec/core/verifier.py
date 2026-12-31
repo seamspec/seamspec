@@ -41,6 +41,13 @@ BASE_ENV_KEYS = frozenset(
 # PATH (§12.4.7). An activated virtualenv (VIRTUAL_ENV set) wins over .venv / venv.
 LOCAL_BIN_DIRS = (".venv/bin", ".venv/Scripts", "venv/bin", "venv/Scripts", "node_modules/.bin")
 
+NO_REPORT = (
+    "\nThe runner ended with exit code 0 but left no complete test report, so no test is known to have passed (counts"
+    " as a failure)."
+)
+TIMED_OUT = "its test timed out"
+STOPPED = "no test is known to have passed: the runner stopped without a complete report"
+
 
 @dataclass
 class RunnerResult:
@@ -53,7 +60,8 @@ class RunnerResult:
     incomplete: bool = False  # not run, or cut off, because the overall deadline was reached
     failed_ids: list[str] | None = None  # None = not attributed; the whole group counts as failing
     could_not_run: bool = False  # missing runner executable or unknown runner: no test ran at all
-    no_report: bool = False  # the runner failed without the report it was asked for: which tests ran is unknown
+    no_report: bool = False  # the runner left no complete report though asked for one: which tests ran is unknown
+    unfinished: dict[str, str] = field(default_factory=dict)  # rules rerun alone without a result, and why
     # What failed, per invariant, when the runner's report says (the readable summary, ADR-20261013-4e9b).
     checks: dict[str, list[reports.FailedCheck]] = field(default_factory=dict)
 
@@ -81,7 +89,7 @@ class VerifyReport:
         ran = sum(
             len(r.invariant_ids)
             for r in self.results
-            if not (r.incomplete or r.timed_out or r.could_not_run or r.no_report)
+            if not (r.incomplete or r.timed_out or r.could_not_run or r.no_report or r.unfinished)
         )
         return ran + len(self.integrity_failures)
 
@@ -320,14 +328,23 @@ def _invoke(
     attributed: reports.Attribution | None = None
     checks: dict[str, list[reports.FailedCheck]] = {}
     if runner.report == "junit":
-        attributed = reports.junit(report_path, ids)
+        attributed = None if reports.stopped_early(stdout) else reports.junit(report_path, ids)
         checks = reports.junit_checks(report_path, ids)
     elif runner.report == "go-test-json":
         attributed, stdout = reports.go_test_json(stdout, ids)
 
     output = stdout + (("\n" + stderr) if stderr else "")
-    if attributed is None:  # report = "none" or unusable report: exit code only
-        passed, failed_ids = proc.returncode == 0, None
+    if attributed is None:
+        # Only `report = "none"` may go by the exit code. Without the report a runner was asked for, exit code 0
+        # says nothing: tested code that ends the process (`os._exit(0)`) leaves the same (ADR-20261230-a872).
+        passed, failed_ids = runner.report == "none" and proc.returncode == 0, None
+        if runner.report != "none" and proc.returncode == 0:
+            asked = runner.report != "junit" or any("{report}" in t for t in (*runner.cmd, *runner.env.values()))
+            output += NO_REPORT + (
+                " Usually the code under test ended the run, for example with `os._exit(0)`."
+                if asked
+                else f" The `cmd` of [runners.{name}] in config.toml doesn't say where to write it: add {{report}}."
+            )
     else:
         failed, empty = attributed
         bad = failed | empty
@@ -409,8 +426,11 @@ def run(
                 if single.incomplete:
                     alone = []  # out of time: keep the group result unattributed
                     unknown = result.no_report
+                    result.unfinished = {}
                     break
-                unknown = unknown or single.no_report or single.timed_out
+                unknown = unknown or single.no_report
+                if single.timed_out or single.no_report:
+                    result.unfinished[inv.id] = TIMED_OUT if single.timed_out else STOPPED
                 if not single.passed:
                     alone.append(inv.id)
                     result.checks.update(single.checks)
