@@ -305,6 +305,95 @@ def test_save_last(py_repo: Path) -> None:
     assert (data["checked"], data["locked"]) == (1, 4)
 
 
+# Code under test that ends the whole process with exit code 0: pytest stops there, without its report.
+ENDS = {
+    "os._exit": "import os\n\n\ndef backoff_delay(n):\n    os._exit(0)\n",
+    "os.execv": "import os, sys\n\n\ndef backoff_delay(n):\n    os.execv(sys.executable, [sys.executable, '-c', ''])\n",
+}
+
+
+@pytest.mark.parametrize("how", ENDS)
+def test_exit_code_0_without_a_report_is_not_a_pass(py_repo: Path, how: str) -> None:
+    """Every rule "passed", and the commit went through, when tested code ended the process (Gemini, R21-F01;
+    in every release up to 0.1.4). Run alone, a rule that doesn't touch that code still passes."""
+    from seamspec.core import failtext
+    from seamspec.core.store import Store
+
+    cfg = load_config(py_repo)
+    caught = write_locked(py_repo, cfg, "inv_00000001", PASS)
+    other = write_locked(py_repo, cfg, "inv_00000002", "def test_other():\n    assert True\n")
+    assert run(py_repo, [caught, other]).passed
+    (py_repo / "src/queue.py").write_text(ENDS[how])
+
+    alone = run(py_repo, [caught])
+    assert not alone.passed and alone.failing_ids == ["inv_00000001"]
+    assert alone.checked == 0 and alone.results[0].no_report
+    together = run(py_repo, [caught, other])
+    assert not together.passed and together.failing_ids == ["inv_00000001"]
+    lines, unexplained = failtext.summary(Store(py_repo), together)
+    assert any("no test is known to have passed" in ln for ln in lines) and unexplained
+    assert "left no complete test report" in together.results[0].output
+
+    cfg.verify.isolate_on_failure = 0  # too many rules to rerun one at a time: none of them counts as passed
+    assert verifier.run(py_repo, cfg, [caught, other]).failing_ids == ["inv_00000001", "inv_00000002"]
+
+
+EXITS = (
+    "import pytest\n\n\ndef backoff_delay(n):\n    if n > 5:\n        pytest.exit('bye', returncode=0)\n    return n\n"
+)
+IN_A_CASE = (
+    "import pytest\nfrom src.queue import backoff_delay\n\n\n@pytest.mark.parametrize('n,want', [(1, 1), (100, 30)])\n"
+    "def test_cap(n, want):\n    assert backoff_delay(n) == want\n"
+)
+IN_TEARDOWN = (
+    "import pytest\nfrom src.queue import backoff_delay\n\n\n@pytest.fixture\ndef late():\n"
+    "    yield\n    backoff_delay(100)\n"
+    "\n\ndef test_first(late):\n    assert True\n\n\ndef test_second():\n    assert backoff_delay(1) == 2\n"
+)
+
+
+@pytest.mark.parametrize("code", [IN_A_CASE, IN_TEARDOWN], ids=["in a case", "in teardown"])
+def test_a_run_pytest_exit_cut_short_is_not_a_pass(py_repo: Path, code: str) -> None:
+    """`pytest.exit(returncode=0)` after one case passed left a report of that case alone: the rule passed, and the
+    next one, which never ran, was blamed (Gemini, R22-F01)."""
+    (py_repo / "src/queue.py").write_text(EXITS)
+    cfg = load_config(py_repo)
+    cut = write_locked(py_repo, cfg, "inv_00000001", code)
+    after = write_locked(py_repo, cfg, "inv_00000002", "def test_other():\n    assert True\n")
+    assert run(py_repo, [cut]).failing_ids == ["inv_00000001"]
+    assert run(py_repo, [cut, after]).failing_ids == ["inv_00000001"]
+
+
+def test_a_rule_that_times_out_alone_is_said_to_time_out(py_repo: Path) -> None:
+    """It was said to have stopped without a report, which nobody asked this runner for (Gemini, R22-F02)."""
+    from seamspec.core import failtext
+    from seamspec.core.store import Store
+
+    code = "import sys, time\nif len(sys.argv) > 2: sys.exit(1)\ntime.sleep(30 if '2' in sys.argv[1] else 0)\n"
+    (py_repo / ".seamspec/slow.py").write_text(code)
+    _custom_runner(py_repo, [sys.executable, ".seamspec/slow.py", "{each}"], timeout=2)
+    cfg = load_config(py_repo)
+    report = run(py_repo, [write_locked(py_repo, cfg, f"inv_0000000{n}", PASS) for n in (1, 2)])
+    assert report.failing_ids == ["inv_00000002"] and report.checked == 0 and not report.results[0].no_report
+    assert "    its test timed out" in failtext.summary(Store(py_repo), report)[0]
+    assert not failtext.did_not_start(report)
+
+
+@pytest.mark.parametrize("report", ["junit", "go-test-json"])
+def test_a_command_that_writes_no_report_is_not_a_pass(py_repo: Path, report: str) -> None:
+    """Only `report = "none"` may go by the exit code. A `cmd` that lost its `{report}` is told so."""
+    _custom_runner(py_repo, [sys.executable, "-c", "print('all good')"], report=report)
+    inv = write_locked(py_repo, load_config(py_repo), "inv_00000001", PASS)
+    result = run(py_repo, [inv]).results[0]
+    assert not result.passed and result.no_report and "left no complete test report" in result.output
+    lost = report == "junit"  # one cause is named, not both (R22-F04)
+    assert ("add {report}" in result.output) == lost and ("ended the run" in result.output) != lost
+
+    _custom_runner(py_repo, [sys.executable, "-c", "print('all good')"], report="none")
+    inv = write_locked(py_repo, load_config(py_repo), "inv_00000002", PASS)
+    assert run(py_repo, [inv]).passed
+
+
 HANG = "import time\n\n\ndef test_hangs():\n    time.sleep(30)\n"
 
 

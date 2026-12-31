@@ -123,3 +123,4 @@ Same as SeamSpec's own ADRs (SPEC §10.3), so these can move into `.seamspec/adr
 | [ADR-20261225-b4e7](ADR-20261225-b4e7-a-damaged-decision-stops-nothing.md) | A decision file that can't be read is reported and stops nothing else | ACCEPTED |
 | [ADR-20261226-5d07](ADR-20261226-5d07-a-decisions-id-matches-its-file-name.md) | A decision's file name gives its id, and only one file has it | ACCEPTED |
 | [ADR-20261230-a708](ADR-20261230-a708-the-source-package-is-a-pax-archive.md) | The source package is a pax archive, built with uv 0.14.0 | ACCEPTED |
+| [ADR-20261230-a872](ADR-20261230-a872-a-run-without-its-report-is-not-a-pass.md) | A run without its report is not a pass, whatever its exit code | ACCEPTED |

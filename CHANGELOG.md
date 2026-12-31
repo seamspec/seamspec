@@ -4,6 +4,10 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+- **Code that ends the test process no longer passes every rule.** When code under test stopped the whole run with exit code 0 (for example `os._exit(0)`), pytest wrote no report and SeamSpec took the exit code for a pass: `seamspec verify`, the commit check and CI let the change through, whatever the rules said. This was so in every release up to 0.1.4. A run without its report now fails, and rules that don't touch that code are still told apart. The same goes for a run cut short by `pytest.exit(returncode=0)` after one of a rule's tests had passed. `sys.exit(0)` was already caught. If you wrote your own `cmd` for a runner with `report = "junit"`, it must contain `{report}`; the message says so when it doesn't.
+- A test run that stopped without its results (an option pytest doesn't know, vitest not installed) no longer comes with the advice to fix a regression or supersede the rule: no check failed.
+
 ### Changed
 - **The source package on PyPI uses the pax archive format**, which PyPI will require for new uploads. Installing SeamSpec is unchanged: `uv tool install seamspec` and `pip install seamspec` take the wheel. Building it from the source package (`--no-binary`) needs a newer uv than 0.9.28.
 

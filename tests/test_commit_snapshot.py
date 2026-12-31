@@ -68,6 +68,16 @@ def test_broken_code_staged_then_fixed_on_disk_is_blocked(locked: tuple[Path, st
     assert commit_staged(root, "keep the cap").returncode == 0
 
 
+def test_a_commit_whose_code_ends_the_test_process_is_blocked(locked: tuple[Path, str]) -> None:
+    """Exit code 0 and no report was taken for a pass, for every rule at once (ADR-20261230-a872)."""
+    root, inv_id = locked
+    (root / "src/queue.py").write_text("import os\n\n\ndef backoff_delay(n):\n    os._exit(0)\n")
+    git(root, "add", "src/queue.py")
+    blocked = commit_staged(root, "end the process")
+    assert blocked.returncode != 0 and inv_id in blocked.stderr
+    assert "no test is known to have passed: the runner stopped without a complete report" in blocked.stderr
+
+
 def test_good_code_staged_and_broken_on_disk_commits(locked: tuple[Path, str]) -> None:
     """The commit records the good version, so it passes; the broken file on disk stays unstaged."""
     root, _ = locked

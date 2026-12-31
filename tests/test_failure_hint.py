@@ -17,7 +17,8 @@ from seamspec.adapters import claude
 from seamspec.cli import app
 from seamspec.core import failtext
 from seamspec.core.reports import FailedCheck
-from seamspec.core.verifier import RunnerResult, VerifyReport
+from seamspec.core.store import Store
+from seamspec.core.verifier import STOPPED, TIMED_OUT, RunnerResult, VerifyReport
 
 from .test_claude_adapter import BROKEN_CODE, lock, stop
 
@@ -35,6 +36,7 @@ def result(ids: list[str], *checks: FailedCheck, **kw) -> RunnerResult:
 
 ERROR = FailedCheck(1, "ModuleNotFoundError: No module named 'src.queue'", errored=True)
 FAILURE = FailedCheck(4, "assert 99.0 <= 30")
+MIXED = result(["inv_1", "inv_2"], failed_ids=["inv_1", "inv_2"], unfinished={"inv_2": STOPPED}, no_report=True)
 
 
 @pytest.mark.parametrize(
@@ -51,6 +53,13 @@ FAILURE = FailedCheck(4, "assert 99.0 <= 30")
             VerifyReport(False, results=[result(["inv_1"], ERROR), result(["inv_2"], timed_out=True, incomplete=True)]),
             False,
         ),
+        # No complete report: a flag the runner doesn't know, or code that ended the run. No check failed (R22-F03)
+        (VerifyReport(False, results=[result(["inv_1", "inv_2"], no_report=True)]), True),
+        (VerifyReport(False, results=[result(["inv_1"], FAILURE, no_report=True)]), False),
+        # Rerun alone, one rule left no report and the other failed without details: that one may be a check (R22-F05)
+        (VerifyReport(False, results=[MIXED]), False),
+        (VerifyReport(False, results=[result(["inv_1"], unfinished={"inv_1": TIMED_OUT})]), False),
+        (VerifyReport(False, results=[result(["inv_1"], unfinished={"inv_1": STOPPED}, no_report=True)]), True),
         (VerifyReport(False, results=[result(["inv_1"])]), False),  # nothing says what failed: assume the worst
         (VerifyReport(False, integrity_failures=["inv_1: harness modified since approval"]), False),
         (VerifyReport(False, config_failures=["pytest.ini changed"], results=[result(["inv_1"], ERROR)]), False),
@@ -58,6 +67,12 @@ FAILURE = FailedCheck(4, "assert 99.0 <= 30")
 )
 def test_did_not_start_only_when_no_check_failed(report: VerifyReport, expected: bool) -> None:
     assert failtext.did_not_start(report) is expected
+
+
+def test_only_the_rule_without_a_report_is_said_to_lack_one(py_repo: Path) -> None:
+    lines, _ = failtext.summary(Store(py_repo), VerifyReport(False, results=[MIXED]))
+    assert sum("without a complete report" in ln for ln in lines) == 1
+    assert any("the runner's report doesn't say where" in ln for ln in lines)
 
 
 def test_verify_says_the_test_did_not_start(git_repo: Path, monkeypatch: pytest.MonkeyPatch, human: None) -> None:

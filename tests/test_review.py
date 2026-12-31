@@ -112,6 +112,16 @@ def test_existing_behavior_passes_on_head(git_repo: Path) -> None:
     assert worktrees(git_repo) == 1
 
 
+def test_a_last_commit_that_ends_the_test_process_is_not_applicable(git_repo: Path) -> None:
+    """Exit code 0 without a report was read as "it passes on HEAD too" (ADR-20261230-a872)."""
+    good = (git_repo / "src/queue.py").read_text()
+    (git_repo / "src/queue.py").write_text("import os\n\n\ndef backoff_delay(n):\n    os._exit(0)\n")
+    git(git_repo, "commit", "-qam", "end the process")
+    (git_repo / "src/queue.py").write_text(good)
+    result = check(git_repo, propose(git_repo)["id"])
+    assert result.verdict == "n/a" and "couldn't run against HEAD" in result.detail
+
+
 def test_not_applicable_cases(git_repo: Path, py_repo_factory=None) -> None:
     failing = propose(git_repo, code="def test_x():\n    assert False\n")["id"]
     assert check(git_repo, failing).verdict == "n/a"
