@@ -37,6 +37,7 @@ from .config import Config
 from .hashing import sha256_bytes
 from .lifecycle import LifecycleError, harness_in_place
 from .models import Invariant
+from .reports import FailedCheck
 from .root import CONFIG_REL
 from .store import Store
 
@@ -46,7 +47,8 @@ LINKED = (".venv", "venv", "node_modules")
 
 # What a HEAD failure looks like when the code under test simply isn't there yet (dogfooding #9,
 # ADR-20261013-a5d3): the test can't import or find what it tests. Matched against the first line
-# of each failure in the runner's report, never against terminal output.
+# of each failure in the runner's report, never against terminal output. A test that didn't compile there
+# (`FailedCheck.not_built`) is the same: it compiles with the change, and nothing ran without it.
 MISSING_CODE = re.compile(
     r"^(ModuleNotFoundError|ImportError|FileNotFoundError|NameError)\b"
     r"|^AttributeError: (partially initialized )?(module|type object) .*\bhas no attribute\b"
@@ -158,7 +160,10 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
             # The copied start script didn't get through its first lines, so a failure here says
             # nothing about the test. Never read that as "fails without your change".
             return RedGreen("n/a", "the test runner couldn't be started for the last commit's code")
-        proved = shim and shim.covered and (shims / applied_marker(shim.script)).exists()
+        if shim:
+            proved = shim.covered and (shims / applied_marker(shim.script)).exists()
+        else:  # Go or Node: no Python that could import today's code (Gemini, R23-F02)
+            proved = starts_without_python(cfg, inv.verification.runner, wt_root, top_dir, root)
         if editable_install(root, top_dir, os.environ) and not proved:
             return RedGreen("n/a", "this project is installed in editable mode, and the test couldn't be pointed at "
                             "the last commit's code")  # fmt: skip
@@ -171,8 +176,9 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
         return RedGreen("n/a", "the test couldn't run against HEAD")
     if before.passed:
         return RedGreen("no", "it passes on HEAD too: fine if it protects behavior that already existed")
-    said = _head_failures(before, inv.id)
-    if said and all(MISSING_CODE.search(message) for message in said):
+    failures = _head_failures(before, inv.id)
+    said = [check.message for check in failures]
+    if said and all(check.not_built or MISSING_CODE.search(check.message) for check in failures):
         return RedGreen(
             "yes",
             f"the last commit doesn't have what this test needs: {_cut(said[0])}. Expected for new code, but it "
@@ -184,9 +190,9 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
     return RedGreen("yes", f"it fails on HEAD and passes with your change{on_head}")
 
 
-def _head_failures(report: verifier.VerifyReport, inv_id: str) -> list[str]:
-    """The first line of each failure of this test on HEAD, when the runner's report gives them."""
-    return [check.message for result in report.results for check in result.checks.get(inv_id, [])]
+def _head_failures(report: verifier.VerifyReport, inv_id: str) -> list[FailedCheck]:
+    """Each failure of this test on HEAD, when the runner's report gives them."""
+    return [check for result in report.results for check in result.checks.get(inv_id, [])]
 
 
 def _cut(text: str) -> str:
@@ -278,9 +284,10 @@ def shim_runner(cfg: Config, name: str, wt_root: Path, shims: Path, top: Path, w
 
 def starts_without_python(cfg: Config, name: str, wt_root: Path, top: Path, root: Path | None = None) -> bool:
     """True only when runner `name` is known not to start Python: its start script runs Node (npx,
-    vitest, jest), so an editable Python install can't hand it the working tree's code. Anything else,
-    a binary, `python -m`, `uv run`, may import the project's Python code. A start script inside the
-    repository `top` itself (not the `node_modules` or virtualenv of `top` or of the SeamSpec project
+    vitest, jest) or it is the go command (the program or a version manager's shell script, never the
+    runner's name in config.toml), so an editable Python install can't hand it the working tree's code.
+    Anything else, another binary, `python -m`, `uv run`, may import the project's Python code. A start
+    script inside the repository `top` itself (not the `node_modules` or virtualenv of `top` or of the SeamSpec project
     `root` inside it) gets no exemption: started by that path, it would run the working tree's copy
     and import beside it (#101)."""
     script = _start_script(cfg, name, wt_root)
@@ -295,9 +302,12 @@ def starts_without_python(cfg: Config, name: str, wt_root: Path, top: Path, root
             first = f.readline(256)
     except OSError:
         return False
+    go = script.name in ("go", "go.exe")
+    if not first.startswith(b"#!"):
+        return go
     if any(c in first for c in (b"'", b'"', b"\\")):  # quoting we don't parse: no exemption (#101)
         return False
-    return first.startswith(b"#!") and _interpreter(first) in ("node", "nodejs", "bun", "deno")
+    return _interpreter(first) in (("sh", "bash", "dash", "zsh") if go else ("node", "nodejs", "bun", "deno"))
 
 
 def _interpreter(first: bytes) -> str:

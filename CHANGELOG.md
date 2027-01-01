@@ -4,6 +4,18 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+- **Go projects.** `seamspec init` in a folder with a `go.mod` sets up `go test`: each rule is one test in a package of its own, under `internal/seamspec/`. Everything works as it does for Python and TypeScript: the review card, the check that a test fails without the change, the commit check on the staged code, and CI. An existing setup is kept as it is; `init` prints the lines to add to `.seamspec/config.toml`. Needs the Go module at the top of the folder you run `init` in; several modules in one repository come later.
+- `seamspec verify --proposed` refuses a Go test that `gofmt` would change, and shows the difference: once a test is locked, formatting it would count as tampering.
+
+### Changed
+- In strict mode, the CODEOWNERS block names only the rule tests, not the whole folder, when a runner keeps them in a folder that isn't SeamSpec's own (only possible with a `harness_dir` you wrote yourself).
+- `seamspec review` says to commit the folder of the rule tests too when it is outside `.seamspec/` (`tests/seamspec/`, `internal/seamspec/`).
+- A test in a language SeamSpec can't read is shown in full in `seamspec review`.
+
+### Fixed
+- In a project with an editable Python install (`uv sync`, `pip install -e`), *"Fails without your change"* said *COULDN'T TELL* for every vitest rule. Vitest starts no Python, so the check can answer.
+
 ## [0.1.5] - 2026-12-31
 
 One important fix: code that ended the test run early could pass every rule. Please upgrade if you use pytest.

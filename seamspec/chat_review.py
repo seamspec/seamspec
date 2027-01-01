@@ -148,7 +148,7 @@ def _checks_text(store: Store, inv: Invariant) -> list[str]:
     harness = store.root / inv.verification.harness_path
     if not harness.is_file():
         return []
-    view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.runner)
+    view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.harness_path)
     how = "read from the test file by SeamSpec" if view.parsed else "lines that look like checks"
     lines = [f"Test: {view.facts()}", *(f"Warning: {w}" for w in view.warnings)]
     if view.checks:

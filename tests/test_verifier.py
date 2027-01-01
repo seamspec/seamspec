@@ -661,7 +661,7 @@ def test_failure_summary_names_the_rule_and_the_check(py_repo: Path) -> None:
         "    Test: .seamspec/tests/test_inv_00000002.py",
     ]
     assert report.to_dict()["results"][0]["checks"]["inv_00000002"] == [
-        {"line": 4, "message": "assert 99.0 <= 30", "cases": 1, "errored": False}
+        {"line": 4, "message": "assert 99.0 <= 30", "cases": 1, "errored": False, "not_built": False}
     ]
 
 

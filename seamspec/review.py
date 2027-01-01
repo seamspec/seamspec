@@ -19,7 +19,7 @@ from typing import Any
 
 import typer
 
-from .core import adr, lifecycle, redgreen, requests, testview, verifier
+from .core import adr, formatting, lifecycle, redgreen, requests, testview, verifier
 from .core.config import Config
 from .core.hashing import sha256_bytes
 from .core.models import DeadEnd, Invariant, InvStatus, utcnow
@@ -120,9 +120,12 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None, fu
     data = harness.read_bytes()  # read once: the card and the hash are of the same bytes
     card = dataclasses.replace(card, harness_sha256=sha256_bytes(data))
     code = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()  # line endings as `read_text` gives them
-    view = testview.analyze(code, inv.verification.runner)
+    view = testview.analyze(code, inv.verification.harness_path)
     typer.echo(f"  Test:   {view.facts()} (runner: {inv.verification.runner})")
     typer.echo(f"          For entire test script refer to: {inv.verification.harness_path}")
+    if inv.status == InvStatus.PROPOSED and formatting.unformatted(inv.verification.harness_path, data):
+        view.warnings.append("not formatted with gofmt: once locked, formatting it counts as tampering. Ask the agent "
+                             "to format it before you approve it")  # fmt: skip
     for warning in view.warnings:
         typer.echo(_style(f"  ! {warning}", bold=True))
 
@@ -364,7 +367,7 @@ def run(store: Store, cfg: Config, full: bool = False) -> Tally:
         if len(seen) < len(dead_ends):  # quit inside the dead-end list: keep the rest "new"
             cursor = seen[-1].created_at if seen else (previous or datetime.min.replace(tzinfo=started.tzinfo))
     _save_review(store, cursor)
-    _summary(tally)
+    _summary(tally, cfg)
     return tally
 
 
@@ -616,7 +619,7 @@ def _review_proposals(
             tally.skipped.append(inv.id)
 
 
-def _summary(t: Tally) -> None:
+def _summary(t: Tally, cfg: Config) -> None:
     parts = [
         (f"approved {len(t.approved)}", t.approved),
         (f"rejected {len(t.rejected)}", t.rejected),
@@ -627,4 +630,6 @@ def _summary(t: Tally) -> None:
     ]
     typer.echo("\nReview done: " + ", ".join(label for label, items in parts if items or label.startswith("approved")))
     if t.approved or t.rejected or t.superseded:
-        typer.echo("Commit the .seamspec/ changes so teammates and CI see them.")
+        outside = {f"{r.harness_dir.strip('/')}/" for r in cfg.runners.values()}  # where some rule tests live (§12A.5)
+        places = [".seamspec/", *sorted(p for p in outside if not p.startswith(".seamspec/"))]
+        typer.echo(f"Commit the {' and '.join(places)} changes so teammates and CI see them.")

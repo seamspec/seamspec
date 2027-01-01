@@ -38,6 +38,7 @@ from typing import Any
 
 import pathspec
 
+from ..core.runners import JS_SUFFIXES
 from ..core.store import atomic_write
 
 SEAMSPEC_DIR = ".seamspec"
@@ -55,7 +56,6 @@ ESLINT_CONFIGS = (
     ".eslintrc.yml", ".eslintignore",
 )  # fmt: skip
 BIOME_CONFIGS = ("biome.json", "biome.jsonc")
-JS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 ONLY_IN_BLOCK = "the only place for it is inside {where}'s marked block, which SeamSpec never edits"
 COMMENT = "SeamSpec: locked rule tests are hashed; a formatter must never rewrite them"
 
@@ -1229,15 +1229,15 @@ def _js_notes(root: Path, wanted: list[str]) -> list[Exclusion]:
     return out
 
 
-def js_harnesses(runners: dict[str, Any]) -> list[str]:
-    """Where JavaScript runners outside `.seamspec/` keep their rule tests: the folder (`tests/seamspec/`) when
-    its name says it is SeamSpec's, else only the files (`tests/{id}.test.ts`), since the project's own
-    tests may be beside them (Copilot, PR #130)."""
+def outside_harnesses(runners: dict[str, Any], suffixes: tuple[str, ...] = ("",)) -> list[str]:
+    """Where runners keep rule tests outside `.seamspec/`, of the files with these endings: the folder
+    (`tests/seamspec/`) when its name says it is SeamSpec's, else only the files (`tests/{id}.test.ts`), since
+    the project's own tests may be beside them (Copilot, PR #130)."""
     out: list[str] = []
     for runner in runners.values():
         folder = PurePosixPath(str(getattr(runner, "harness_dir", "")).strip().strip("/"))
         name = str(getattr(runner, "filename", ""))
-        if not name.endswith(JS_SUFFIXES) or folder.parts[:1] == (SEAMSPEC_DIR,):
+        if not name.endswith(suffixes) or folder.parts[:1] == (SEAMSPEC_DIR,):
             continue
         entry = f"{folder.as_posix()}/" if "seamspec" in folder.name else (folder / name).as_posix()
         if entry not in out:
@@ -1261,7 +1261,8 @@ def _off_limits(root: Path, rel: str, runners: dict[str, Any]) -> str | None:
 def plan(root: Path, runners: dict[str, Any] | None = None) -> Plan:
     """What `seamspec init` would change, and what `doctor` reports. Reads only."""
     runners = runners or {}
-    wanted = [f"{SEAMSPEC_DIR}/", *js_harnesses(runners)]
+    wanted = [f"{SEAMSPEC_DIR}/", *outside_harnesses(runners, JS_SUFFIXES)]  # for JavaScript tools
+    every = [f"{SEAMSPEC_DIR}/", *outside_harnesses(runners)]  # pre-commit runs tools for any language
     out = Plan()
     checks: tuple[tuple[str, Callable[[dict[str, str]], Exclusion | None]], ...] = (
         ("ruff", lambda texts: _ruff(root, texts)),
@@ -1269,7 +1270,7 @@ def plan(root: Path, runners: dict[str, Any] | None = None) -> Plan:
         ("isort", lambda texts: _isort(root, texts)),
         ("flake8", lambda texts: _flake8(root, texts)),
         ("pylint", lambda texts: _pylint(root, texts)),
-        ("pre-commit", lambda texts: _precommit(root, texts, wanted)),
+        ("pre-commit", lambda texts: _precommit(root, texts, every)),
         ("prettier", lambda texts: _prettier(root, texts, wanted)),
     )
     for tool, check in checks:
@@ -1277,7 +1278,13 @@ def plan(root: Path, runners: dict[str, Any] | None = None) -> Plan:
         try:
             found = check(texts)
         except _Unreadable as exc:
-            found = Exclusion(tool, exc.rel, "manual", f"an exclusion for {_shown(wanted)}", str(exc))
+            found = Exclusion(
+                tool,
+                exc.rel,
+                "manual",
+                f"an exclusion for {_shown(every if tool == 'pre-commit' else wanted)}",
+                str(exc),
+            )
         if found is None:
             continue
         if found.status in ("added", "updated"):

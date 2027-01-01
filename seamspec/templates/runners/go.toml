@@ -1,0 +1,12 @@
+[runners.go]
+# One package per rule, so a test that doesn't compile can't stop the others (§12A.2).
+# -count=1: never a cached result. Go doesn't see every file a test reads, so an old pass could hide a change.
+# Modules and the build cache are your own; other GO* variables aren't passed on (§12.4.7).
+cmd = ["go", "test", "-json", "-count=1", "{each}"]
+# GOFLAGS saved with `go env -w` can skip tests (-short, -run). Go ignores an empty value, so this is a harmless one.
+env = { GOFLAGS = "-count=1" }
+each = ["{dir}"]
+harness_dir = "internal/seamspec"
+filename = "{id}/seamspec_test.go"
+report = "go-test-json"
+paths = ["**/*.go"]

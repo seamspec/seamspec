@@ -6,16 +6,16 @@ from importlib.resources import files
 import pytest
 
 from seamspec.core.config import Config, ConfigError, RunnerCfg, config_json_schema, parse_config
-from seamspec.core.runners import V01_PRESETS, preset
+from seamspec.core.runners import PRESETS, preset
 from seamspec.core.schemas import validation_errors
 from seamspec.installers.scaffold import render_config
 
 
 def test_presets_load() -> None:
-    for name in V01_PRESETS:
+    for name in PRESETS:
         cfg = preset(name)
-        assert "{each}" in cfg.cmd and "{report}" in " ".join(cfg.cmd)
-        assert cfg.report == "junit"
+        assert "{each}" in cfg.cmd
+        assert ("{report}" in " ".join(cfg.cmd)) == (cfg.report == "junit") and cfg.report != "none"
 
 
 def test_harness_paths_and_protect_globs() -> None:

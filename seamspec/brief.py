@@ -37,7 +37,7 @@ def _test(store: Store, inv: Invariant) -> dict[str, Any]:
     out: dict[str, Any] = {"path": inv.verification.harness_path, "runner": inv.verification.runner}
     if not harness.is_file():
         return {**out, "missing": True}
-    view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.runner)
+    view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.harness_path)
     return {
         **out,
         "lines": len(view.lines),

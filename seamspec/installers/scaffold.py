@@ -18,7 +18,7 @@ from ..core import braindump, runners, trust
 from ..core.config import load_config, parse_config
 from ..core.lifecycle import approver_identity
 from ..core.root import CONFIG_REL
-from ..core.runners import V01_PRESETS, Detection, detect, preset_toml
+from ..core.runners import PRESETS, Detection, detect, preset_toml
 from ..core.store import Store, atomic_write
 from ..core.verifier import FINGERPRINTS_REL, confirm_fingerprints, current_fingerprints
 from . import directive, git_hooks
@@ -62,6 +62,8 @@ class InitReport:
     hook: git_hooks.HookResult | None = None
     # Lines someone wrote inside SeamSpec's CLAUDE.md block, which init moved above it instead of deleting.
     kept_lines: list[str] = field(default_factory=list)
+    # Languages found here that the existing config.toml, kept as it is, has no runner for.
+    not_configured: list[str] = field(default_factory=list)
 
     def add(self, path: str, what: str) -> None:
         self.actions.append((path, what))
@@ -82,7 +84,7 @@ def render_config(mode: Mode, runners: list[str]) -> str:
     if runners:
         tables = "\n".join(preset_toml(r) for r in runners)
     else:
-        commented = "\n".join(preset_toml(r) for r in V01_PRESETS)
+        commented = "\n".join(preset_toml(r) for r in PRESETS)
         tables = "# No supported language detected. Uncomment the runner you need:\n" + "\n".join(
             f"# {ln}" if ln else "#" for ln in commented.splitlines()
         )
@@ -273,6 +275,7 @@ def init(
     # Follow the config actually on disk, so re-running init after editing it stays consistent.
     cfg = load_config(root)
     report.mode = cfg.mode
+    report.not_configured = runners.not_configured(found, cfg)
     for runner in cfg.runners.values():
         (root / runner.harness_dir).mkdir(parents=True, exist_ok=True)
         for rel in runner.config_files:

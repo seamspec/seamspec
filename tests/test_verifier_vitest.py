@@ -130,8 +130,13 @@ def test_pre_commit_blocks_a_typescript_regression(ts_repo: Path, monkeypatch: p
     assert f"  {out['id']} · " in blocked.stderr and "    line " in blocked.stderr, blocked.stderr
 
 
-def test_red_green_in_a_typescript_repo(ts_repo: Path) -> None:
+@pytest.mark.parametrize("editable_python", [False, True])
+def test_red_green_in_a_typescript_repo(ts_repo: Path, editable_python: bool) -> None:
     """The HEAD worktree has no node_modules of its own; red-green links the project's in (§11.4)."""
+    if editable_python:  # vitest starts no Python, so it can still answer (Gemini, R23-F02)
+        site = ts_repo / ".venv/lib/python3.12/site-packages"
+        site.mkdir(parents=True)
+        (site / "_demo.pth").write_text(f"{ts_repo}\n")
     from seamspec.core import lifecycle, redgreen
     from seamspec.core.store import Store
 

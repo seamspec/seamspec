@@ -65,6 +65,29 @@ jobs:
         env:
           SEAMSPEC_REQUIRE_VITEST: "1"
 
+  # Real `go test` runs (tests/test_go.py) on the two Go versions the Go team supports.
+  # SEAMSPEC_REQUIRE_GO turns a missing Go into a failure instead of a skip.
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["stable", "oldstable"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.14.0"  # pinned: a newer uv builds a different package (#96); upgrade on purpose
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false  # the test modules have no dependencies
+      - run: uv sync --locked
+      - run: uv run pytest tests/test_go.py
+        env:
+          SEAMSPEC_REQUIRE_GO: "1"
+
   # SeamSpec governs this repo (ADR-20261006-0f6e): its LOCKED rules also run on every PR,
   # so a commit made with --no-verify, or on another machine, can't slip past them.
   seamspec:
@@ -85,11 +108,12 @@ jobs:
   # report one check per OS/Python pair, and those names change whenever the matrix does.
   ci-ok:
     if: always()
-    needs: [test, test-macos, vitest, seamspec]
+    needs: [test, test-macos, vitest, go, seamspec]
     runs-on: ubuntu-latest
     steps:
       - run: >-
           test "${{ needs.test.result }}" = "success" &&
           test "${{ needs.test-macos.result }}" = "success" &&
           test "${{ needs.vitest.result }}" = "success" &&
+          test "${{ needs.go.result }}" = "success" &&
           test "${{ needs.seamspec.result }}" = "success"
