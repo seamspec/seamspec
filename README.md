@@ -9,7 +9,7 @@ When you tell your coding agent *"totals must never go negative"* or *"we tried 
 
 From then on, a change that breaks it is stopped, whoever makes it. Changing the rule itself takes your approval.
 
-> **Status:** v0.1, the first release. It works with Claude Code, Cursor, VS Code (Copilot) and Antigravity, for projects tested with pytest or vitest.
+> **Status:** v0.1, on [PyPI](https://pypi.org/project/seamspec/); each release is in the [changelog](https://github.com/seamspec/seamspec/blob/main/CHANGELOG.md). It works with Claude Code, Cursor, VS Code (Copilot) and Antigravity, for projects tested with pytest or vitest. **Next, v0.2:** Go, jest, Rust and your own test command.
 
 ## What it looks like
 
@@ -66,7 +66,7 @@ Install the `seamspec` command:
 uv tool install seamspec
 ```
 
-To upgrade later, run `uv tool upgrade seamspec`, then `seamspec init` in each project to move its Claude Code plugin to match.
+To upgrade later, run `uv tool upgrade seamspec`, then `seamspec init` in each project to move its Claude Code plugin to match. If you use the CI workflow, change the version in `.github/workflows/seamspec.yml` too.
 
 Then, in your project:
 
@@ -77,6 +77,7 @@ seamspec init
 `init` asks before it changes anything outside your project. It:
 - sets up the rule ledger (`.seamspec/`);
 - adds a short protocol to `CLAUDE.md` / `AGENTS.md` that tells the agent when to propose rules;
+- keeps your linters and formatters (ruff, black, prettier, …) out of SeamSpec's files;
 - installs the git pre-commit check, and offers the Claude Code plugin and a CI workflow;
 - with `--hosts cursor,vscode,antigravity`, sets up those editors too.
 
@@ -107,9 +108,19 @@ The guard that matters for a team is **CI**: it runs every approved rule on each
   - **when the agent finishes a task** (a hook in your editor);
   - **before every commit** (it tests exactly what the commit records);
   - **in CI** (`seamspec verify --all --ci`).
+- **No result is not a pass.** If a rule's tests are all skipped or empty, or the run stops before it finishes, that counts as a failure.
 - **Changed on purpose.** A requirement that really changed goes through a supersede request you approve. The old rule is retired, never deleted, and the history stays in git.
 - **Your notes count too.** Jot anything in `BRAINDUMP.md`; the agent sorts it into proposed rules, decisions, dead ends or ideas. Rules whose code doesn't exist yet are kept as *planned* and shown to the agent until they can be tested.
 - **Model-free.** SeamSpec itself never calls an AI model. It's a command-line tool, hooks and an MCP server, and everything lives in your git repository.
+
+## What it doesn't do
+
+- **It isn't a sandbox.** Rule tests run with your permissions, and so does your agent. SeamSpec stops agreements from being broken by accident or unnoticed; someone set on cheating can still skip the local checks (`git commit --no-verify`) or write code that behaves only while it's tested. Make the CI check required, and read the changes.
+- **A rule is as good as its test.** A weak test lets broken code through, so read the card before you approve.
+- **Only pytest and vitest for now.** jest, Go, Rust and your own test command come in v0.2.
+- **One `.seamspec/` per repository for now.** Separate rules per service in a monorepo are planned.
+
+The plan is in [the design spec, section 22](https://github.com/seamspec/seamspec/blob/main/docs/SPEC.md#22-roadmap).
 
 ## Everyday commands
 
@@ -126,7 +137,7 @@ The guard that matters for a team is **CI**: it runs every approved rule on each
 - `/seamspec:lock` to protect a behaviour;
 - `/seamspec:dead-end` to record what failed;
 - `/seamspec:supersede` to replace a rule;
-- `/seamspec:explain`, `/seamspec:drain`, `/seamspec:status`.
+- `/seamspec:explain`, `/seamspec:drain`, `/seamspec:context`, `/seamspec:status`, `/seamspec:checkpoint`.
 
 In Cursor, VS Code and Antigravity they are `/seamspec-lock` and so on. You can also just say it in plain words ("protect this", "that didn't work").
 
@@ -136,6 +147,7 @@ In Cursor, VS Code and Antigravity they are `/seamspec-lock` and so on. You can 
 - [Setting it up in your editor](https://github.com/seamspec/seamspec/blob/main/docs/editors.md)
 - [Design spec](https://github.com/seamspec/seamspec/blob/main/docs/SPEC.md): the full design, kept in step with the code
 - [Decision records](https://github.com/seamspec/seamspec/blob/main/docs/adr/README.md): why it works the way it does, including every benchmark plan and result
+- [Changelog](https://github.com/seamspec/seamspec/blob/main/CHANGELOG.md)
 - [Progress](https://github.com/seamspec/seamspec/blob/main/docs/PROGRESS.md)
 
 ## Contributing
