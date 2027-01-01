@@ -122,8 +122,8 @@ def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
     passed: dict[str, int] = defaultdict(int)
     text: list[str] = []
     cut_short = False
-    running: dict[str, set[str]] = defaultdict(set)  # per rule's package: its tests without a result yet
-    ended: dict[str, str] = {}
+    running: dict[str, set[str]] = defaultdict(set)  # packages without a result yet: their tests without one
+    ended: set[str] = set()
     for line in stdout.splitlines():
         try:
             ev = json.loads(line)
@@ -139,10 +139,9 @@ def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
         if owners and not test and action in ("pass", "fail", "skip"):
             unfinished = running.pop(package, None)
             cut_short |= action != "fail" and bool(unfinished)
-            ended[package] = action
+            ended.add(package)
         elif owners:
             cut_short |= action == "start" and package in running  # the run before this one never ended
-            ended.pop(package, None)
             tests = running[package]
             if action == "run":
                 tests.add(test)
@@ -155,6 +154,6 @@ def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
                 passed[o] += 1
         elif action == "output":
             text.append(str(ev.get("Output", "")).rstrip("\n"))
-    if cut_short or not all(any(p.endswith(i) for p in ended) for i in ids):
+    if cut_short or running or not all(any(p.endswith(i) for p in ended) for i in ids):
         return None, "\n".join(text)
     return (failed, {i for i in ids if passed[i] == 0} - failed), "\n".join(text)

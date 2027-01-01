@@ -416,6 +416,14 @@ def test_a_run_cut_short_only_when_rules_run_together_keeps_its_reason(py_repo: 
     assert report.results[0].no_report and report.checked == 0 and failtext.did_not_start(report)
 
 
+def test_a_go_stream_with_the_same_rule_under_two_paths_needs_both() -> None:
+    """One import path finished, the other only started (Copilot on #143)."""
+    done = [{"Action": "pass", "Package": "m/inv_00000001", **t} for t in ({"Test": "TestA"}, {})]
+    other = {"Action": "start", "Package": "gopath/inv_00000001"}
+    for events, want in ((done, (set(), set())), ([*done, other], None), ([other, *done], None)):
+        assert reports.go_test_json("\n".join(map(json.dumps, events)), ["inv_00000001"])[0] == want
+
+
 def test_a_go_stream_without_one_of_the_rules_attributes_nothing() -> None:
     """The stream ended before the second package: that rule "ran no tests", and wasn't rerun (Copilot on #143)."""
     lines = [{"Action": "pass", "Package": "m/inv_00000001", **t} for t in ({"Test": "TestA"}, {})]
