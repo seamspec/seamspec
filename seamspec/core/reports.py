@@ -116,12 +116,12 @@ def junit_checks(report_path: Path, ids: list[str]) -> dict[str, list[FailedChec
 def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
     """Parse `go test -json`. Also returns plain-text output for the agent.
     A package with "no test files" or only skipped tests passes no test, so it lands in `empty`.
-    A stream cut short attributes nothing: a rule's package has no result of its own, or one that isn't a
-    failure while one of its tests has none (Copilot on #141)."""
+    A stream cut short attributes nothing: a rule's package has no result of its own (each time it ran), or one
+    that isn't a failure while one of its tests has none (Copilot on #141 and #143)."""
     failed: set[str] = set()
     passed: dict[str, int] = defaultdict(int)
     text: list[str] = []
-    any_event = False
+    cut_short = False
     running: dict[str, set[str]] = defaultdict(set)  # per rule's package: its tests without a result yet
     ended: dict[str, str] = {}
     for line in stdout.splitlines():
@@ -133,17 +133,20 @@ def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
         if not isinstance(ev, dict):
             text.append(line)
             continue
-        any_event = True
         owners = {i for i in ids if str(ev.get("Package", "")).endswith(i)}
         action = ev.get("Action")
         package, test = str(ev.get("Package", "")), ev.get("Test")
-        if owners:
-            if action in ("pass", "fail", "skip"):
-                if test:
-                    running[package].discard(test)
-                else:
-                    ended[package] = action
-            running[package].update({test} if test and action == "run" else ())
+        if owners and not test and action in ("pass", "fail", "skip"):
+            cut_short |= action != "fail" and bool(running.pop(package, None))
+            ended[package] = action
+        elif owners:
+            cut_short |= action == "start" and package in running  # the run before this one never ended
+            ended.pop(package, None)
+            tests = running[package]
+            if action == "run":
+                tests.add(test)
+            elif action in ("pass", "fail", "skip"):
+                tests.discard(test)
         if action == "fail":
             failed |= owners
         elif action == "pass" and ev.get("Test"):
@@ -151,7 +154,6 @@ def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
                 passed[o] += 1
         elif action == "output":
             text.append(str(ev.get("Output", "")).rstrip("\n"))
-    cut_short = any(p not in ended or (tests and ended[p] != "fail") for p, tests in running.items())
-    if not any_event or cut_short:
+    if cut_short or not all(any(p.endswith(i) for p in ended) for i in ids):
         return None, "\n".join(text)
     return (failed, {i for i in ids if passed[i] == 0} - failed), "\n".join(text)

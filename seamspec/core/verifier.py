@@ -422,23 +422,21 @@ def run(
             and 1 < len(invs) <= cfg.verify.isolate_on_failure
         ):
             alone: list[str] = []
-            unknown = False
+            no_report = result.no_report  # stays true when no rule alone explains it (Copilot on #143)
             for inv in invs:
                 single = _invoke(root, cfg, name, runner, [inv], deadline, first_on_path)
                 if single.incomplete:
                     alone = []  # out of time: keep the group result unattributed
-                    unknown = result.no_report
+                    result.no_report = no_report
                     result.unfinished = {}
                     break
-                unknown = unknown or single.no_report
+                result.no_report |= single.no_report
                 if single.timed_out or single.no_report:
                     result.unfinished[inv.id] = TIMED_OUT if single.timed_out else STOPPED
                 if not single.passed:
                     alone.append(inv.id)
                     result.checks.update(single.checks)
             result.failed_ids = alone or None
-            if alone:  # else every rule passes alone: what the group left, or didn't, still stands
-                result.no_report = unknown
         report.results.append(result)
 
     report.incomplete = any(r.incomplete for r in report.results)

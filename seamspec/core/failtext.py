@@ -96,7 +96,9 @@ def summary(store: Store, report: VerifyReport) -> tuple[list[str], list[RunnerR
         if result.passed:
             continue
         ids = result.failed_ids if result.failed_ids is not None else result.invariant_ids
-        explained = bool(ids) and all(result.checks.get(i) and not _unfinished(result, i) for i in ids)
+        explained = (
+            bool(ids) and not result.no_report and all(result.checks.get(i) and i not in result.unfinished for i in ids)
+        )
         if not explained:
             unexplained.append(result)
         for inv_id in ids:

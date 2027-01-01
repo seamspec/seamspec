@@ -396,14 +396,17 @@ def test_a_failed_check_does_not_hide_that_the_run_was_cut_short(py_repo: Path) 
     assert unexplained and not failtext.did_not_start(report)  # a check did fail: still a regression
 
 
+ENDS_ON_THE_SECOND_CALL = (
+    "import os\n\nCALLS = []\n\n\ndef backoff_delay(n):\n    CALLS.append(n)\n"
+    "    if len(CALLS) == 2:\n        os._exit(0)\n    return 1\n"
+)
+
+
 def test_a_run_cut_short_only_when_rules_run_together_keeps_its_reason(py_repo: Path) -> None:
     """Each rule passes alone, so the rerun dropped the reason and counted both as checked (Copilot on #141)."""
     from seamspec.core import failtext
 
-    (py_repo / "src/queue.py").write_text(
-        "import os\n\nCALLS = []\n\n\ndef backoff_delay(n):\n    CALLS.append(n)\n"
-        "    if len(CALLS) == 2:\n        os._exit(0)\n    return 1\n"
-    )
+    (py_repo / "src/queue.py").write_text(ENDS_ON_THE_SECOND_CALL)
     cfg = load_config(py_repo)
     code = "from src.queue import backoff_delay\n\n\ndef test_one():\n    assert backoff_delay(1) == 1\n"
     rules = [write_locked(py_repo, cfg, f"inv_0000000{n}", code) for n in (1, 2)]
@@ -411,6 +414,29 @@ def test_a_run_cut_short_only_when_rules_run_together_keeps_its_reason(py_repo: 
     report = run(py_repo, rules)
     assert not report.passed and report.failing_ids == ["inv_00000001", "inv_00000002"]
     assert report.results[0].no_report and report.checked == 0 and failtext.did_not_start(report)
+
+
+def test_a_go_stream_without_one_of_the_rules_attributes_nothing() -> None:
+    """The stream ended before the second package: that rule "ran no tests", and wasn't rerun (Copilot on #143)."""
+    lines = [{"Action": "pass", "Package": "m/inv_00000001", **t} for t in ({"Test": "TestA"}, {})]
+    stdout = "\n".join(json.dumps(e) for e in lines)
+    assert reports.go_test_json(stdout, ["inv_00000001"])[0] == (set(), set())
+    assert reports.go_test_json(stdout, ["inv_00000001", "inv_00000002"])[0] is None
+
+
+def test_a_rule_failing_alone_does_not_hide_that_the_group_was_cut_short(py_repo: Path) -> None:
+    from seamspec.core import failtext
+    from seamspec.core.store import Store
+
+    (py_repo / "src/queue.py").write_text(ENDS_ON_THE_SECOND_CALL)
+    cfg = load_config(py_repo)
+    code = "from src.queue import backoff_delay\n\n\ndef test_one():\n    assert backoff_delay(1) == {}\n"
+    rules = [write_locked(py_repo, cfg, f"inv_0000000{n}", code.format(n)) for n in (1, 2)]
+    report = run(py_repo, rules)
+    assert report.failing_ids == ["inv_00000002"] and report.checked == 0
+    lines, unexplained = failtext.summary(Store(py_repo), report)
+    assert any("assert 1 == 2" in ln for ln in lines) and "no complete test report" in unexplained[0].output
+    assert not failtext.did_not_start(report)
 
 
 def test_a_rule_that_times_out_alone_is_said_to_time_out(py_repo: Path) -> None:
@@ -554,6 +580,9 @@ def test_a_go_stream_cut_short_attributes_nothing() -> None:
     assert parse(*first) is None  # no result for the package
     assert parse(*first, ("run", "TestB")) is None
     assert parse(*first, ("run", "TestB"), ("pass", None)) is None  # TestB has no result
+    assert parse(*first, ("pass", None), ("start", None)) is None  # a second run, cut short
+    assert parse(("start", None), ("run", "TestA"), ("start", None), *first, ("pass", None)) is None  # the first was
+    assert parse(("start", None), *first, ("pass", None), ("start", None), *first, ("pass", None)) == (set(), set())
     assert parse(*first, ("run", "TestB"), ("fail", None)) == ({"inv_00000001"}, set())  # a panic: the package fails
 
 
