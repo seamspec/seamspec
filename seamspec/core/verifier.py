@@ -328,7 +328,9 @@ def _invoke(
     attributed: reports.Attribution | None = None
     checks: dict[str, list[reports.FailedCheck]] = {}
     if runner.report == "junit":
-        attributed = None if reports.stopped_early(stdout) else reports.junit(report_path, ids)
+        # Both streams: a `cmd` that wraps pytest may send its output to stderr (Copilot on #141)
+        cut_short = reports.stopped_early(stdout) or reports.stopped_early(stderr or "")
+        attributed = None if cut_short else reports.junit(report_path, ids)
         checks = reports.junit_checks(report_path, ids)
     elif runner.report == "go-test-json":
         attributed, stdout = reports.go_test_json(stdout, ids)
@@ -420,22 +422,21 @@ def run(
             and 1 < len(invs) <= cfg.verify.isolate_on_failure
         ):
             alone: list[str] = []
-            unknown = False
+            no_report = result.no_report  # stays true when no rule alone explains it (Copilot on #143)
             for inv in invs:
                 single = _invoke(root, cfg, name, runner, [inv], deadline, first_on_path)
                 if single.incomplete:
                     alone = []  # out of time: keep the group result unattributed
-                    unknown = result.no_report
+                    result.no_report = no_report
                     result.unfinished = {}
                     break
-                unknown = unknown or single.no_report
+                result.no_report |= single.no_report
                 if single.timed_out or single.no_report:
                     result.unfinished[inv.id] = TIMED_OUT if single.timed_out else STOPPED
                 if not single.passed:
                     alone.append(inv.id)
                     result.checks.update(single.checks)
             result.failed_ids = alone or None
-            result.no_report = unknown
         report.results.append(result)
 
     report.incomplete = any(r.incomplete for r in report.results)

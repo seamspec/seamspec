@@ -364,6 +364,89 @@ def test_a_run_pytest_exit_cut_short_is_not_a_pass(py_repo: Path, code: str) -> 
     assert run(py_repo, [cut, after]).failing_ids == ["inv_00000001"]
 
 
+def test_pytest_exit_is_seen_when_a_wrapper_prints_to_stderr(py_repo: Path) -> None:
+    """Only stdout was searched for pytest's `Exit` line (Copilot on #141)."""
+    (py_repo / "src/queue.py").write_text(EXITS)
+    (py_repo / "wrap.py").write_text(
+        "import sys, pytest\nsys.stdout = sys.stderr\nsys.exit(pytest.main(sys.argv[1:]))\n"
+    )
+    config = py_repo / ".seamspec/config.toml"
+    text = config.read_text()
+    assert text.count('cmd = ["pytest", ') == 1
+    config.write_text(text.replace('cmd = ["pytest", ', f'cmd = [{json.dumps(sys.executable)}, "wrap.py", '))
+    cfg = load_config(py_repo)
+    good = write_locked(py_repo, cfg, "inv_00000002", "def test_other():\n    assert True\n")
+    assert run(py_repo, [good]).passed
+    assert run(py_repo, [write_locked(py_repo, cfg, "inv_00000001", IN_TEARDOWN), good]).failing_ids == ["inv_00000001"]
+
+
+def test_a_failed_check_does_not_hide_that_the_run_was_cut_short(py_repo: Path) -> None:
+    """The reason and the runner's output were left out once one check had failed (Copilot on #141)."""
+    from seamspec.core import failtext
+    from seamspec.core.store import Store
+
+    (py_repo / "src/queue.py").write_text(EXITS)
+    code = (
+        "from src.queue import backoff_delay\n\n\ndef test_a():\n    assert backoff_delay(1) == 2\n"
+        "\n\ndef test_b():\n    backoff_delay(100)\n"
+    )
+    report = run(py_repo, [write_locked(py_repo, load_config(py_repo), "inv_00000001", code)])
+    lines, unexplained = failtext.summary(Store(py_repo), report)
+    assert any("assert 1 == 2" in ln for ln in lines) and any("without a complete report" in ln for ln in lines)
+    assert unexplained and not failtext.did_not_start(report)  # a check did fail: still a regression
+
+
+ENDS_ON_THE_SECOND_CALL = (
+    "import os\n\nCALLS = []\n\n\ndef backoff_delay(n):\n    CALLS.append(n)\n"
+    "    if len(CALLS) == 2:\n        os._exit(0)\n    return 1\n"
+)
+
+
+def test_a_run_cut_short_only_when_rules_run_together_keeps_its_reason(py_repo: Path) -> None:
+    """Each rule passes alone, so the rerun dropped the reason and counted both as checked (Copilot on #141)."""
+    from seamspec.core import failtext
+
+    (py_repo / "src/queue.py").write_text(ENDS_ON_THE_SECOND_CALL)
+    cfg = load_config(py_repo)
+    code = "from src.queue import backoff_delay\n\n\ndef test_one():\n    assert backoff_delay(1) == 1\n"
+    rules = [write_locked(py_repo, cfg, f"inv_0000000{n}", code) for n in (1, 2)]
+    assert all(run(py_repo, [rule]).passed for rule in rules)
+    report = run(py_repo, rules)
+    assert not report.passed and report.failing_ids == ["inv_00000001", "inv_00000002"]
+    assert report.results[0].no_report and report.checked == 0 and failtext.did_not_start(report)
+
+
+def test_a_go_stream_with_the_same_rule_under_two_paths_needs_both() -> None:
+    """One import path finished, the other only started (Copilot on #143)."""
+    done = [{"Action": "pass", "Package": "m/inv_00000001", **t} for t in ({"Test": "TestA"}, {})]
+    other = {"Action": "start", "Package": "gopath/inv_00000001"}
+    for events, want in ((done, (set(), set())), ([*done, other], None), ([other, *done], None)):
+        assert reports.go_test_json("\n".join(map(json.dumps, events)), ["inv_00000001"])[0] == want
+
+
+def test_a_go_stream_without_one_of_the_rules_attributes_nothing() -> None:
+    """The stream ended before the second package: that rule "ran no tests", and wasn't rerun (Copilot on #143)."""
+    lines = [{"Action": "pass", "Package": "m/inv_00000001", **t} for t in ({"Test": "TestA"}, {})]
+    stdout = "\n".join(json.dumps(e) for e in lines)
+    assert reports.go_test_json(stdout, ["inv_00000001"])[0] == (set(), set())
+    assert reports.go_test_json(stdout, ["inv_00000001", "inv_00000002"])[0] is None
+
+
+def test_a_rule_failing_alone_does_not_hide_that_the_group_was_cut_short(py_repo: Path) -> None:
+    from seamspec.core import failtext
+    from seamspec.core.store import Store
+
+    (py_repo / "src/queue.py").write_text(ENDS_ON_THE_SECOND_CALL)
+    cfg = load_config(py_repo)
+    code = "from src.queue import backoff_delay\n\n\ndef test_one():\n    assert backoff_delay(1) == {}\n"
+    rules = [write_locked(py_repo, cfg, f"inv_0000000{n}", code.format(n)) for n in (1, 2)]
+    report = run(py_repo, rules)
+    assert report.failing_ids == ["inv_00000002"] and report.checked == 0
+    lines, unexplained = failtext.summary(Store(py_repo), report)
+    assert any("assert 1 == 2" in ln for ln in lines) and "no complete test report" in unexplained[0].output
+    assert not failtext.did_not_start(report)
+
+
 def test_a_rule_that_times_out_alone_is_said_to_time_out(py_repo: Path) -> None:
     """It was said to have stopped without a report, which nobody asked this runner for (Gemini, R22-F02)."""
     from seamspec.core import failtext
@@ -481,6 +564,9 @@ def test_go_test_json_parser() -> None:
         {"Action": "output", "Package": "m/internal/seamspec/inv_00000002", "Output": "boom\n"},
         {"Action": "fail", "Package": "m/internal/seamspec/inv_00000002", "Test": "TestB"},
         {"Action": "skip", "Package": "m/internal/seamspec/inv_00000003", "Test": "TestC"},
+        {"Action": "pass", "Package": "m/internal/seamspec/inv_00000001"},
+        {"Action": "fail", "Package": "m/internal/seamspec/inv_00000002"},
+        {"Action": "skip", "Package": "m/internal/seamspec/inv_00000003"},
     ]
     stdout = "\n".join(json.dumps(e) for e in events) + "\n# build noise\n"
     ids = ["inv_00000001", "inv_00000002", "inv_00000003"]
@@ -488,6 +574,26 @@ def test_go_test_json_parser() -> None:
     assert attributed == ({"inv_00000002"}, {"inv_00000003"})
     assert "boom" in text and "# build noise" in text
     assert reports.go_test_json("not json at all", ids)[0] is None
+
+
+def test_a_go_stream_cut_short_attributes_nothing() -> None:
+    """One test passed, the next had only started, exit code 0: that was a pass (Copilot on #141)."""
+
+    def parse(*events: tuple[str, str | None]) -> reports.Attribution | None:
+        lines = [{"Action": a, "Package": "m/inv_00000001", **({"Test": t} if t else {})} for a, t in events]
+        return reports.go_test_json("\n".join(json.dumps(e) for e in lines), ["inv_00000001"])[0]
+
+    first = (("run", "TestA"), ("pass", "TestA"))
+    assert parse(*first, ("pass", None)) == (set(), set())
+    assert parse(*first) is None  # no result for the package
+    assert parse(*first, ("run", "TestB")) is None
+    assert parse(*first, ("run", "TestB"), ("pass", None)) is None  # TestB has no result
+    assert parse(*first, ("pass", None), ("start", None)) is None  # a second run, cut short
+    assert parse(("start", None), ("run", "TestA"), ("start", None), *first, ("pass", None)) is None  # the first was
+    assert parse(("start", None), *first, ("pass", None), ("start", None), *first, ("pass", None)) == (set(), set())
+    failed = (("start", None), ("run", "TestA"), ("fail", "TestA"), ("fail", None))
+    assert parse(*failed, ("start", None), *first, ("pass", None)) == ({"inv_00000001"}, set())  # failed, run again
+    assert parse(*first, ("run", "TestB"), ("fail", None)) == ({"inv_00000001"}, set())  # a panic: the package fails
 
 
 # --- what failed, for the summary (dogfooding #11, ADR-20261013-4e9b) -------------------------------
