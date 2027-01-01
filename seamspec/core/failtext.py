@@ -62,17 +62,23 @@ def _rule(store: Store, inv_id: str, body: list[str]) -> list[str]:
     return out
 
 
-def _why_unexplained(result: RunnerResult, inv_id: str) -> str:
+def _unfinished(result: RunnerResult, inv_id: str) -> str | None:
+    """Why this rule's run has no complete result, or None."""
     if inv_id in result.unfinished:
         return result.unfinished[inv_id]
+    # reruns name the rules in `unfinished`; without them the whole group has no report (R22-F05)
+    return STOPPED if result.no_report and result.failed_ids is None else None
+
+
+def _why_unexplained(result: RunnerResult, inv_id: str) -> str:
+    if reason := _unfinished(result, inv_id):
+        return reason
     if result.incomplete:
         return "not checked: time ran out"
     if result.timed_out:
         return TIMED_OUT
     if result.could_not_run:
         return "its test could not be started"
-    if result.no_report and result.failed_ids is None:  # else `unfinished` says which rules (R22-F05)
-        return STOPPED
     if result.failed_ids is None and len(result.invariant_ids) > 1:
         return f"one or more of these {len(result.invariant_ids)} rules failed; the runner's report doesn't say which"
     return "failed; the runner's report doesn't say where"
@@ -90,7 +96,7 @@ def summary(store: Store, report: VerifyReport) -> tuple[list[str], list[RunnerR
         if result.passed:
             continue
         ids = result.failed_ids if result.failed_ids is not None else result.invariant_ids
-        explained = bool(ids) and all(result.checks.get(i) for i in ids)
+        explained = bool(ids) and all(result.checks.get(i) and not _unfinished(result, i) for i in ids)
         if not explained:
             unexplained.append(result)
         for inv_id in ids:
@@ -101,6 +107,8 @@ def summary(store: Store, report: VerifyReport) -> tuple[list[str], list[RunnerR
                 if checks
                 else [f"    {_why_unexplained(result, inv_id)}"]
             )
+            if checks and (reason := _unfinished(result, inv_id)):  # checks failed before the run was cut short
+                body.append(f"    {reason}")
             lines += _rule(store, inv_id, body)
     return lines[1:], unexplained  # a blank line between rules, none before the first
 

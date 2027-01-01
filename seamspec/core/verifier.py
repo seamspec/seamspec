@@ -328,7 +328,9 @@ def _invoke(
     attributed: reports.Attribution | None = None
     checks: dict[str, list[reports.FailedCheck]] = {}
     if runner.report == "junit":
-        attributed = None if reports.stopped_early(stdout) else reports.junit(report_path, ids)
+        # Both streams: a `cmd` that wraps pytest may send its output to stderr (Copilot on #141)
+        cut_short = reports.stopped_early(stdout) or reports.stopped_early(stderr or "")
+        attributed = None if cut_short else reports.junit(report_path, ids)
         checks = reports.junit_checks(report_path, ids)
     elif runner.report == "go-test-json":
         attributed, stdout = reports.go_test_json(stdout, ids)
@@ -435,7 +437,8 @@ def run(
                     alone.append(inv.id)
                     result.checks.update(single.checks)
             result.failed_ids = alone or None
-            result.no_report = unknown
+            if alone:  # else every rule passes alone: what the group left, or didn't, still stands
+                result.no_report = unknown
         report.results.append(result)
 
     report.incomplete = any(r.incomplete for r in report.results)
