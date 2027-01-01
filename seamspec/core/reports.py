@@ -15,7 +15,7 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -118,7 +118,7 @@ def junit_checks(report_path: Path, ids: list[str]) -> dict[str, list[FailedChec
 
 def _go_events(stdout: str) -> Iterator[dict[str, Any] | str]:
     """The events of `go test -json`, and as text every line that isn't one."""
-    for line in stdout.splitlines():
+    for line in stdout.removesuffix("\n").split("\n"):  # not `splitlines`: a message may have a U+0085 in it
         try:
             event = json.loads(line)
         except ValueError:
@@ -126,23 +126,41 @@ def _go_events(stdout: str) -> Iterator[dict[str, Any] | str]:
         yield event if isinstance(event, dict) else line
 
 
+@dataclass
+class _GoTests:
+    """The tests of one package: which are running now, and which others each of them started. Go doesn't say who
+    started a test, so that is every running one whose name its own begins with. For parallel tests called `a`
+    and `a/b` that can be one too many; a pass is then not counted, never one counted that isn't there."""
+
+    running: dict[str, bool] = field(default_factory=dict)  # name -> it waits, as a parallel test does first
+    started: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+
+    def see(self, action: object, test: str) -> None:
+        if action == "run":
+            for other, waits in self.running.items():
+                if not waits and test.startswith(f"{other}/"):  # `a/b` after `a` ended is no part of it (R23-F10)
+                    self.started[other].add(test)
+            self.running[test] = False
+        elif action in ("pause", "cont") and test in self.running:
+            self.running[test] = action == "pause"
+        elif action in ("pass", "fail", "skip"):
+            self.running.pop(test, None)
+
+
 def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
     """Parse `go test -json`. Also returns plain-text output for the agent, compiler messages included.
     A package with "no test files" or only skipped tests passes no test, so it lands in `empty`. Go reports a
     test whose subtests were all skipped as passed, so only tests without subtests count (Gemini, R21-F02); and
     a fuzz test without a single input, which never calls its check, so of those only the inputs count (R23-F01).
-    A test holds another when that one starts before it ends: `t.Run("a/b", …)` after `t.Run("a", …)` is no part
-    of `a` (R23-F10).
     A stream cut short attributes nothing: a rule's package has no result of its own (each time it ran), or one
     that isn't a failure while one of its tests has none (Copilot on #141 and #143), or an event is cut off in
     the middle of its line. Every other line that isn't an event is the go command's own text."""
     failed: set[str] = set()
     passed: dict[str, set[str]] = defaultdict(set)  # package -> tests that passed
-    holders: dict[str, set[str]] = defaultdict(set)  # package -> tests that only hold others
+    tests: dict[str, _GoTests] = defaultdict(_GoTests)
     text: list[str] = []
     cut_short = False
-    running: dict[str, set[str]] = defaultdict(set)  # packages without a result yet: their tests without one
-    paused: dict[str, set[str]] = defaultdict(set)  # of those, the parallel ones that wait: they start nothing
+    running: set[str] = set()  # packages without a result yet
     ended: set[str] = set()
     for ev in _go_events(stdout):
         if isinstance(ev, str):
@@ -153,21 +171,14 @@ def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
         action = ev.get("Action")
         package, test = str(ev.get("Package", "")), str(ev.get("Test") or "")
         if owners and not test and action in ("pass", "fail", "skip"):
-            unfinished = running.pop(package, None)
-            cut_short |= action != "fail" and bool(unfinished)
+            cut_short |= action != "fail" and bool(tests[package].running)
+            tests[package].running.clear()
+            running.discard(package)
             ended.add(package)
         elif owners:
             cut_short |= action == "start" and package in running  # the run before this one never ended
-            tests = running[package]
-            if action == "run":
-                holders[package] |= {t for t in tests - paused[package] if test.startswith(f"{t}/")}
-                tests.add(test)
-            elif action == "pause":
-                paused[package].add(test)
-            elif action == "cont":
-                paused[package].discard(test)
-            elif action in ("pass", "fail", "skip"):
-                tests.discard(test)
+            running.add(package)
+            tests[package].see(action, test)
         if action == "fail":
             failed |= owners
         elif action == "pass" and test:
@@ -176,8 +187,12 @@ def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
             text.append(str(ev.get("Output", "")).rstrip("\n"))
     if cut_short or running or not all(any(p.endswith(i) for p in ended) for i in ids):
         return None, "\n".join(text)
-    # A fuzz test itself never counts either, even without inputs
-    ran = [p for p, done in passed.items() if any("/" in t or not t.startswith("Fuzz") for t in done - holders[p])]
+    # A test that started others only holds them. A fuzz test itself never counts either, even without inputs
+    ran = [
+        p
+        for p, done in passed.items()
+        if any("/" in t or not t.startswith("Fuzz") for t in done if not tests[p].started.get(t))
+    ]
     empty = {i for i in ids if not any(p.endswith(i) for p in ran)}
     return (failed, empty - failed), "\n".join(text)
 
@@ -211,7 +226,7 @@ def go_test_checks(stdout: str, harnesses: dict[str, str]) -> dict[str, list[Fai
     printed: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)  # (package, test) -> (line, its type)
     builds: dict[str, list[str]] = defaultdict(list)
     failures: list[tuple[str, str, str]] = []  # package, test ("" for the package), the build that failed
-    unfinished: dict[str, list[str]] = defaultdict(list)
+    tests: dict[str, _GoTests] = defaultdict(_GoTests)
     for ev in _go_events(stdout):
         if isinstance(ev, str):
             continue
@@ -221,16 +236,17 @@ def go_test_checks(stdout: str, harnesses: dict[str, str]) -> dict[str, list[Fai
             builds[str(ev.get("ImportPath", ""))].append(output)
         elif action == "output":
             printed[package, test].append((output, str(ev.get("OutputType") or "")))
-        elif action == "run":
-            unfinished[package].append(test)
-        elif action in ("pass", "skip", "fail"):
-            if test in unfinished[package]:
-                unfinished[package].remove(test)
+        else:
+            tests[package].see(action, test)
             if action == "fail" and not test:  # a panic or `log.Fatal` ends the run before these have a result
-                failures += [(package, t, "") for t in unfinished.pop(package, [])]
+                failures += [(package, t, "") for t in tests[package].running]
+                tests[package].running.clear()
             if action == "fail":
                 failures.append((package, test, str(ev.get("FailedBuild") or "")))
     found: dict[str, dict[tuple[int | None, str, bool, bool], int]] = defaultdict(dict)
+    failed: dict[str, set[str]] = defaultdict(set)
+    for package, test, _ in failures:
+        failed[package].add(test)
     for package, test, build in failures:
         for owner in (i for i in harnesses if package.endswith(i)):
             harness = harnesses[owner]
@@ -238,7 +254,7 @@ def go_test_checks(stdout: str, harnesses: dict[str, str]) -> dict[str, list[Fai
                 checks = _go_build_errors(builds[build], harness)
             else:
                 checks = _go_failures(printed[package, test], harness, setup=not test)
-                if test and not checks and not any(p == package and t.startswith(f"{test}/") for p, t, _ in failures):
+                if test and not checks and not tests[package].started.get(test, set()) & failed[package]:
                     checks = _go_last_words(printed[package, test], harness)
             for check in checks:
                 key = (check.line, check.message, check.errored, check.not_built)

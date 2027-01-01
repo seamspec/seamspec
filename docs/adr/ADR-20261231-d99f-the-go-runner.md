@@ -54,6 +54,7 @@ None yet. Candidates for the owner to approve: a test that never ran doesn't pas
 - Code under test can still leave out a single *subtest* (`-test.skip=TestSum/one`): its name exists only while the test runs, so SeamSpec can't know it is missing. That is part of the honest limit in SPEC §12.2, like a forged result.
 - A `cmd` with its own `-run` fails every rule it leaves a test out of.
 - A Go test whose only subtest is skipped on one system fails there, even if the test around it checked something.
+- Go doesn't report which test started another. Of parallel subtests named like `a` and `a/b`, `a` may be taken for one that only holds others; its pass then doesn't count. That can fail a rule whose other subtests are all skipped, never pass one.
 - A project whose tests need flags saved in `GOFLAGS`, such as `-tags`, puts them in the runner's `cmd`.
 - `go test ./...` runs locked rules too, as with vitest (§12A.5).
 - Several Go modules in one repository wait for 0.3.0 (ADR-20261231-b544).

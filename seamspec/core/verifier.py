@@ -423,12 +423,12 @@ def run(
     invariants: list[Invariant],
     deadline: float | None = None,
     fingerprints: dict[str, str] | None = None,
-    first_on_path: Sequence[str] = (),
+    first_on_path: Mapping[str, Sequence[str]] | None = None,
 ) -> VerifyReport:
     """Verify `invariants`. `deadline` is a time.monotonic() value: hooks pass
     now + verify.stop_deadline_seconds; pre-commit and CI pass None (no deadline, always the full set).
     `fingerprints` overrides the committed fingerprints.json (used by approve, §19.8).
-    `first_on_path`: folders put first on the runners' PATH (red-green only, §11.4)."""
+    `first_on_path`: for each runner, folders put first on its PATH (red-green and the commit check, §11.4)."""
     report = VerifyReport(passed=True)
     report.config_failures = check_fingerprints(root, cfg, fingerprints)
 
@@ -459,7 +459,8 @@ def run(
             )
             continue
 
-        result = _invoke(root, cfg, name, runner, invs, deadline, first_on_path)
+        first = (first_on_path or {}).get(name, ())
+        result = _invoke(root, cfg, name, runner, invs, deadline, first)
         # Fallback attribution (§12A.4): rerun each harness alone, while time remains.
         if (
             not result.passed
@@ -470,7 +471,7 @@ def run(
             alone: list[str] = []
             no_report = result.no_report  # stays true when no rule alone explains it (Copilot on #143)
             for inv in invs:
-                single = _invoke(root, cfg, name, runner, [inv], deadline, first_on_path)
+                single = _invoke(root, cfg, name, runner, [inv], deadline, first)
                 if single.incomplete:
                     alone = []  # out of time: keep the group result unattributed
                     result.no_report = no_report

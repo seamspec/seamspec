@@ -17,14 +17,25 @@ from typer.testing import CliRunner
 
 from seamspec import brief, chat_review, review
 from seamspec.cli import _verify_staged, app
-from seamspec.core import failtext, formatting, lifecycle, redgreen, reports, runners, testview, trust, verifier
+from seamspec.core import (
+    failtext,
+    formatting,
+    lifecycle,
+    redgreen,
+    reports,
+    runners,
+    snapshot,
+    testview,
+    trust,
+    verifier,
+)
 from seamspec.core.config import load_config, parse_config
 from seamspec.core.models import InvStatus
 from seamspec.core.store import Store
 from seamspec.installers import ci, lint_exclusions, scaffold
 
 from .conftest import git
-from .test_venvcopy import SHOW, TRIPLE, break_staged, make_project
+from .test_venvcopy import IMPORTED, SHOW, TRIPLE, break_staged, make_project
 from .verify_helpers import write_locked
 
 ONE, TWO = "inv_00000001", "inv_00000002"
@@ -84,6 +95,19 @@ def test_a_name_with_a_slash_is_not_a_subtest_of_another() -> None:
     holds = [a[0], test("pause", "TestX/a"), test("cont", "TestX/a"), *b, a[1]]  # now it really is one of its own
     events = [test("run", "TestX"), *holds, test("pass", "TestX"), test("pass")]
     assert reports.go_test_json(stream(*events), [ONE])[0] == (set(), {ONE})
+    said_why = [said(n, f"    seamspec_test.go:{line}: why") for n, line in (("TestX/a", 8), ("TestX/a/b", 9))]
+    failed = [a[0], said_why[0], test("fail", "TestX/a"), b[0], said_why[1], test("fail", "TestX/a/b")]
+    events = [test("run", "TestX"), *failed, test("fail", "TestX"), test("fail")]
+    assert failures(*events) == [(8, "why"), (9, "why")]  # each has its own message (Copilot on #145)
+
+
+def test_any_character_in_a_message_keeps_the_report_whole() -> None:
+    """Go writes U+0085 as it is, and `str.splitlines` splits there (Copilot on #145)."""
+    told = json.dumps({"Package": PKG, **said("TestX", "    x_test.go:3: a\x85b\x1cc")}, ensure_ascii=False)
+    whole = [stream(test("run", "TestX")), told, stream(test("pass", "TestX"), test("pass"))]
+    assert reports.go_test_json("\n".join(whole) + "\n", [ONE])[0] == (set(), set())
+    view = card('func TestX(t *testing.T) {\n\tname := "a\x85b\x0cc"\n\tt.Fatal(name)\n}')
+    assert [(c.line, c.text) for c in view.checks] == [(9, "t.Fatal(name)")]
 
 
 @pytest.mark.parametrize(
@@ -237,8 +261,10 @@ def test_the_tests_a_go_file_has() -> None:
         "func TestMain(m *testing.M) {}\nfunc Testing(t *testing.T) {}\nfunc testE(t *testing.T) {}\n"
         "func BenchmarkF(b *testing.B) {}\nfunc ExampleG() {}\n// func TestH(t *testing.T) {}\n"
         "/*\nfunc TestI(t *testing.T) {}\n*/\nvar s = `\nfunc TestJ(t *testing.T) {}\n`\n"
+        "/* why */ func TestK(t *testing.T) {}\nfunc (s suite) TestL(t *testing.T) {}\n"  # K: Copilot on #145
+        "/* why */ func ExampleM() {\n\tfmt.Println(1)\n\t// Output: 1\n}\n"
     )
-    assert testview.go_tests(code) == {"TestA", "Test", "Test_b", "FuzzC", "ExampleD"}
+    assert testview.go_tests(code) == {"TestA", "Test", "Test_b", "FuzzC", "ExampleD", "TestK", "ExampleM"}
 
 
 @pytest.mark.parametrize(
@@ -313,7 +339,19 @@ def test_what_reaches_outside(imports: str, code: str, outside: set[str]) -> Non
 
 
 def test_a_language_seamspec_cannot_read_is_shown_in_full() -> None:
-    assert testview.analyze("expect(1)", "inv_1a2b3c4d.rb").whole == "SeamSpec can't read .rb files"
+    view = testview.analyze("expect(1)", "inv_1a2b3c4d.rb")
+    assert view.whole == "SeamSpec can't read .rb files" and "can't say what this test checks" in " ".join(
+        view.warnings
+    )
+
+
+def test_the_reviewer_is_told_that_nobody_read_the_test(py_repo: Path) -> None:
+    """Its brief said that a plain text scan had found no checks (Copilot on #145)."""
+    (py_repo / "x.rb").write_text("expect(1)\n")
+    rule = write_locked(py_repo, load_config(py_repo), ONE, "def test_x():\n    assert True\n")
+    place = rule.verification.model_copy(update={"harness_path": "x.rb"})
+    told = brief._test(Store(py_repo), rule.model_copy(update={"verification": place}))
+    assert told["checks_found_by"].startswith("nothing") and ".rb" in told["warnings"][0]
 
 
 # --- setup ---
@@ -346,6 +384,13 @@ def test_the_hint_names_the_module_and_a_package(tmp_path: Path) -> None:
         (tmp_path / rel).write_text(f"package {name}\n")
     hint = runners.import_hint(tmp_path, "go", "{id}/seamspec_test.go") or ""
     assert '`import "example.com/demo/pkg/calc"`' in hint and "gofmt" in hint
+    (tmp_path / "pkg/calc/calc.go").unlink()
+    (tmp_path / "cmd/internal").mkdir(parents=True)  # only code under cmd/ may import it (Copilot on #145)
+    (tmp_path / "cmd/internal/x.go").write_text("package internal\n")
+    assert "cmd/internal" not in (runners.import_hint(tmp_path, "go", "x_test.go") or "").split("`, and use")[0]
+    (tmp_path / "internal").mkdir()
+    (tmp_path / "internal/x.go").write_text("package internal\n")
+    assert '`import "example.com/demo/internal"`' in (runners.import_hint(tmp_path, "go", "x_test.go") or "")
     (tmp_path / "demo.go").write_text("package demo\n")
     (tmp_path / "main.go").unlink()
     assert '`import "example.com/demo"`' in (runners.import_hint(tmp_path, "go", "x_test.go") or "")
@@ -686,6 +731,33 @@ def test_python_started_by_a_go_test_imports_the_copys_code(go_repo: Path, monke
     module.write_text(TRIPLE.replace("3", "5"))  # now broken on disk only
     report = _verify_staged(go_repo, cfg, [rule])
     assert report.passed, report.to_dict()
+
+
+def test_each_runner_has_its_own_path_in_the_copy(go_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One list for all put the virtualenv's stand-in before pytest's redirected start script, and a good commit
+    was refused (Copilot on #145)."""
+    shutil.rmtree(go_repo / ".seamspec")
+    (go_repo / "pyproject.toml").write_text("[project]\nname = 'widgets'\n")
+    scaffold.init(go_repo, auto_run=True, actor="Maya Rao <maya@example.com>")
+    make_project(go_repo, "path")
+    venv = go_repo / ".venv/bin"
+    monkeypatch.setenv("VIRTUAL_ENV", str(venv.parent))
+    monkeypatch.setenv("PATH", f"{venv}{os.pathsep}{os.environ['PATH']}")
+    cfg = load_config(go_repo)
+    cfg = cfg.model_copy(update={"runners": {name: cfg.runners[name] for name in ("go", "pytest")}})
+    rules = [write_locked(go_repo, cfg, ONE, PASS, "go"), write_locked(go_repo, cfg, TWO, IMPORTED, "pytest")]
+    git(go_repo, "add", "-A")
+    (go_repo / "lib/widgets/new.py").write_text(TRIPLE.replace("3", "5"))  # broken on disk only
+    report = _verify_staged(go_repo, cfg, rules)
+    assert report.passed and len(report.results) == 2, report.to_dict()
+
+    go = cfg.runners["go"]
+    paths = {name: f"/opt/{name}{os.pathsep}{venv}" for name in ("old", "new")}
+    two = {n: go.model_copy(update={"env": go.env | {"PATH": path}}) for n, path in paths.items()}
+    for name in two:
+        two[name] = two[name].model_copy(update={"cmd": [shutil.which("go"), *go.cmd[1:]]})
+    with snapshot.staged(go_repo, cfg.model_copy(update={"runners": two}), []) as snap:
+        assert {name: path[0] for name, path in snap.first_on_path.items()} == {"old": "/opt/old", "new": "/opt/new"}
 
 
 def test_an_unformatted_test_is_refused_before_review(

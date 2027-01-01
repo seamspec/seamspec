@@ -113,6 +113,7 @@ class TestView:
     lines: list[str]
     checks: list[Check] = field(default_factory=list)
     parsed: bool = True  # False: the checks come from a plain text scan, not from a parse
+    scanned: bool = True  # False: SeamSpec can't read the language at all
     warnings: list[str] = field(default_factory=list)
     outside: set[str] = field(default_factory=set)  # network / other-program modules or calls it uses
     # The lines that import or use them (1-based), shown on the card instead of the whole test
@@ -127,6 +128,11 @@ class TestView:
     def facts(self) -> str:
         n, c = len(self.lines), len(self.checks)
         return f"{n} line{'s' if n != 1 else ''} · {c} check{'s' if c != 1 else ''}"
+
+
+def _lines(code: str) -> list[str]:
+    """Only at `\\n`, as compilers count lines. `splitlines` also splits at characters that can be in a string."""
+    return code.removesuffix("\n").split("\n") if code else []
 
 
 def _one_line(text: str, limit: int = CHECK_TEXT_MAX) -> str:
@@ -464,8 +470,8 @@ _GO_TOKEN = re.compile(
     r"""(?P<comment>//[^\n]*|/\*.*?\*/)|(?P<quoted>"(?:\\.|[^"\\\n])*"|`[^`]*`|'(?:\\.|[^'\\\n])+')""", re.DOTALL
 )
 _GO_T = re.compile(r"\b(\w+)\s+(?:\*testing\.[TBF]|testing\.TB)\b")
-_GO_TEST = re.compile(r"^func\s+((?:Test|Fuzz)\w*)\s*\(\s*(?:\w+\s+)?\*\s*(?:\w+\.)?[TF]\s*,?\s*\)", re.MULTILINE)
-_GO_EXAMPLE_FUNC = re.compile(r"^func\s+(Example\w*)\s*\(\s*\)\s*\{", re.MULTILINE)
+_GO_TEST = re.compile(r"\bfunc\s+((?:Test|Fuzz)\w*)\s*\(\s*(?:\w+\s+)?\*\s*(?:\w+\.)?[TF]\s*,?\s*\)")
+_GO_EXAMPLE_FUNC = re.compile(r"\bfunc\s+(Example\w*)\s*\(\s*\)\s*\{")
 _GO_ASSERT = re.compile(r"(?<![\w.])(?:assert|require)\.[A-Z]\w*\(|(?<![\w.])Expect\(")
 # An example fails when what it prints differs from this comment.
 _GO_EXAMPLE = re.compile(r"\s*((?:Unordered )?output:)", re.IGNORECASE)
@@ -485,7 +491,7 @@ _GO_LOCAL = {
 def _go(code: str, view: TestView) -> None:
     view.parsed = False
     blank = _GO_TOKEN.sub(_js_blank, code)  # same length and lines
-    bare = blank.splitlines()
+    bare = _lines(blank)
     names = "|".join(sorted({re.escape(n) for n in _GO_T.findall(blank)} | {"t"}))
     fails = re.compile(rf"(?<![\w.])(?:{names})\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\(")
     outputs = _go_outputs(code, blank)
@@ -594,10 +600,12 @@ _READERS = {"python": _python, "javascript": _javascript, "go": _go}
 def analyze(code: str, path: str) -> TestView:
     """Read a rule test. Its file's ending says how: Python is parsed, JavaScript / TypeScript and Go are
     scanned as text. SeamSpec can't read any other language, so the whole test is shown."""
-    view = TestView(lines=code.splitlines())
+    view = TestView(lines=_lines(code))
     if (reader := _READERS.get(language(path))) is None:
         view.parsed = False
+        view.scanned = False
         view.whole = f"SeamSpec can't read {PurePosixPath(path).suffix or 'this kind of'} files"
+        view.warnings.append(f"{view.whole}, so it can't say what this test checks: read the whole test")
         return view
     reader(code, view)
     if view.outside and not view.outside_lines:  # its lines couldn't be pinned down: show it all

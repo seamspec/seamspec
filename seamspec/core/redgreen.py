@@ -152,9 +152,8 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
         try:
             shim = shim_runner(cfg, inv.verification.runner, wt_root, shims, top_dir, wt)
             path, complete = python_on_path(cfg, inv.verification.runner, wt_root, shims, top_dir, wt)
-            before = verifier.run(
-                wt_root, cfg, [staged_head], fingerprints=prints, first_on_path=shim.first_on_path if shim else path
-            )
+            first = {inv.verification.runner: shim.first_on_path if shim else path}
+            before = verifier.run(wt_root, cfg, [staged_head], fingerprints=prints, first_on_path=first)
         except OSError as exc:
             return RedGreen("n/a", f"couldn't run the test against HEAD: {exc}")
         if shim and not (shims / APPLIED).exists():
@@ -164,7 +163,7 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
         if shim:
             proved = shim.covered and (shims / applied_marker(shim.script)).exists()
         else:  # Go or Node: not a Python that could import today's code (Gemini, R23-F02)
-            proved = complete and starts_without_python(cfg, inv.verification.runner, wt_root, top_dir, root)
+            proved = complete and starts_without_python(cfg, inv.verification.runner, wt_root, top_dir, root, wt)
         if editable_install(root, top_dir, os.environ) and not proved:
             return RedGreen("n/a", "this project is installed in editable mode, and the test couldn't be pointed at "
                             "the last commit's code")  # fmt: skip
@@ -289,20 +288,24 @@ def python_on_path(cfg: Config, name: str, wt_root: Path, shims: Path, top: Path
     return venvcopy.on_path(env.get("PATH", ""), wt_root, shims, top, wt)
 
 
-def starts_without_python(cfg: Config, name: str, wt_root: Path, top: Path, root: Path | None = None) -> bool:
+def starts_without_python(
+    cfg: Config, name: str, wt_root: Path, top: Path, root: Path | None = None, wt: Path | None = None
+) -> bool:
     """True only when runner `name` itself is known not to be Python (`python_on_path` is for one that its tests
     start): its start script runs Node (npx, vitest, jest) or it is the go command (the program or a version
     manager's shell script, never the runner's name in config.toml), so an editable Python install can't hand it
     the working tree's code. Anything else, another binary, `python -m`, `uv run`, may import the project's Python
     code. A start script inside the repository `top` itself (not the `node_modules` or virtualenv of `top` or of
     the SeamSpec project `root` inside it) gets no exemption: started by that path, it would run the working
-    tree's copy and import beside it (#101)."""
+    tree's copy and import beside it (#101). Nor does one in the copy `wt` (`./go`): it can start the real
+    virtualenv by its full path (Copilot, #145)."""
     script = _start_script(cfg, name, wt_root)
     if script is None:
         return False
-    real, repo = os.path.realpath(script), os.path.realpath(top)
-    deps = [os.path.realpath(base / d) for base in dict.fromkeys([top, root or top]) for d in LINKED]
-    if real.startswith(repo + os.sep) and not any(real.startswith(d + os.sep) for d in deps):
+    real, trees = os.path.realpath(script), [top, wt or wt_root]
+    deps = [os.path.realpath(base / d) for base in dict.fromkeys([*trees, root or top, wt_root]) for d in LINKED]
+    inside = any(real.startswith(os.path.realpath(t) + os.sep) for t in trees)
+    if inside and not any(real.startswith(d + os.sep) for d in deps):
         return False
     try:
         with script.open("rb") as f:

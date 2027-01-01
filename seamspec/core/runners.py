@@ -208,6 +208,8 @@ def _go_package(root: Path) -> str | None:
         parts = folder.relative_to(root).parts
         if any(p.startswith((".", "_")) or p in ("vendor", "testdata", "node_modules", "seamspec") for p in parts):
             continue
+        if "internal" in parts[1:]:  # `cmd/internal` is only for code under cmd/ (Copilot, #145)
+            continue
         for file in sorted(f for f in folder.glob("*.go") if not f.name.endswith("_test.go"))[:1]:
             try:
                 found = re.search(r"^package\s+(\w+)", file.read_text(encoding="utf-8"), re.MULTILINE)
@@ -224,7 +226,8 @@ def _go_hint(root: Path) -> str:
     return (
         f'Import project packages by their module path, e.g. `import "{example}"`, and use what they export: each '
         "rule is a package of its own (`package seamspec`), in one file, so it can't share helpers with another "
-        "rule. A `main` package can't be imported: move the code to a package of its own, or test the program by "
+        "rule. A `main` package can't be imported, nor one in an `internal` folder further down "
+        "(`cmd/internal`): move the code to a package of its own, or test the program by "
         "running it. Format the test with gofmt (tabs, sorted imports) before you propose it: a locked test can't "
         "be reformatted, and `seamspec verify --proposed` refuses one that isn't."
     )
