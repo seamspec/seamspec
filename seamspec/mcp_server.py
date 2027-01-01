@@ -143,7 +143,7 @@ def _runner_hints(svc: Services, rels: list[str]) -> list[dict[str, str]]:
     for name, runner in sorted(svc.cfg.runners.items()):
         if not runner.paths or any(matches(runner.paths, r) for r in rels):
             hint = {"runner": name, "test_location": runner.harness_path("<id>")}
-            if text := runners.import_hint(svc.root, name):
+            if text := runners.import_hint(svc.root, name, runner.filename):
                 hint["import_hint"] = text
             hint["command"] = _command_note(svc, runner)
             hints.append(hint)

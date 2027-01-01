@@ -73,7 +73,7 @@ def test_gitignore_merge_keeps_existing(tmp_path: Path) -> None:
         ({"setup.py": ""}, ["pytest"], []),
         ({"requirements-dev.txt": ""}, ["pytest"], []),
         ({"package.json": '{"dependencies": {"jest": "1"}}'}, [], ["jest"]),
-        ({"go.mod": "module x"}, [], ["go"]),
+        ({"go.mod": "module x"}, ["go"], []),
         ({"Cargo.toml": ""}, [], ["cargo"]),
         ({"pyproject.toml": "", "package.json": '{"devDependencies": {"vitest": "1"}}'}, ["pytest", "vitest"], []),
         ({"package.json": "not json"}, [], []),

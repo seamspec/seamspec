@@ -560,7 +560,7 @@ def test_prettierignore_must_skip_the_whole_folder(tmp_path: Path) -> None:
 
 
 def test_harness_folders_are_normalised() -> None:
-    assert le.js_harnesses(VITEST) == ["tests/seamspec/"]
+    assert le.outside_harnesses(VITEST) == ["tests/seamspec/"]
 
 
 def test_line_endings_are_kept(tmp_path: Path) -> None:
@@ -879,7 +879,7 @@ def test_eslint_and_biome_must_really_ignore_the_folder(tmp_path: Path, name: st
 
 def test_tests_kept_beside_the_projects_own_are_excluded_by_name(tmp_path: Path) -> None:
     shared = js_runner(harness_dir="tests", filename="seamspec_{id}.test.ts")
-    assert le.js_harnesses(shared) == ["tests/seamspec_{id}.test.ts"]
+    assert le.outside_harnesses(shared) == ["tests/seamspec_{id}.test.ts"]
     root = project(tmp_path, {".pre-commit-config.yaml": "repos: []\n", ".prettierrc": "{}\n"})
     run(root, shared)
     first = (root / ".pre-commit-config.yaml").read_text().splitlines()[0]

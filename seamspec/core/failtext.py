@@ -119,10 +119,10 @@ REGRESSION_HINT = (
     "Fix the regression, or if the change is intentional, supersede the rule (`seamspec supersede <id> --reason ...`)."
 )
 NOT_STARTED_HINT = (
-    "No check failed: the tests stopped with an error before or around their checks (while importing, setting"
-    " up or tearing down), couldn't be started, or stopped without a complete report. Often that's the setup: a"
-    " missing package, the wrong Python, a broken conftest. It can also be code the test imports that was renamed"
-    " or removed, or that ends the whole run. Fix that, then run `seamspec verify` again."
+    "No check failed: the tests stopped with an error before or around their checks (while compiling, importing,"
+    " setting up or tearing down), couldn't be started, or stopped without a complete report. Often that's the"
+    " setup: a missing package, the wrong Python, a broken conftest. It can also be code the test imports that"
+    " doesn't compile, was renamed or removed, or ends the whole run. Fix that, then run `seamspec verify` again."
 )
 
 

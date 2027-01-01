@@ -762,11 +762,14 @@ def test_long_text_is_cut_visibly_and_dead_end_reasons_are_shown_in_full(in_repo
     assert why.endswith("…") and len(why) < 330
 
 
+READS = {"pytest": "test_x.py", "vitest": "x.test.ts"}
+
+
 def test_vitest_checks_are_labeled_as_a_plain_scan() -> None:
     from seamspec.core import testview
 
     view = testview.analyze(
-        "import { expect, test } from 'vitest';\ntest('x', () => {\n  expect(1).toBe(1);\n});\n", "vitest"
+        "import { expect, test } from 'vitest';\ntest('x', () => {\n  expect(1).toBe(1);\n});\n", "x.test.ts"
     )
     assert not view.parsed and [(c.line, c.text) for c in view.checks] == [(3, "expect(1).toBe(1);")]
     assert view.facts() == "4 lines · 1 check"
@@ -802,7 +805,7 @@ def test_vitest_checks_are_labeled_as_a_plain_scan() -> None:
 def test_what_counts_as_a_check(code: str, checks: list[tuple[int, str]], warning: str | None) -> None:
     from seamspec.core import testview
 
-    view = testview.analyze(code, "pytest")
+    view = testview.analyze(code, "test_x.py")
     assert [(c.line, c.text) for c in view.checks] == checks
     assert (warning is None and not view.warnings) or any(warning in w for w in view.warnings)
 
@@ -840,7 +843,7 @@ def test_what_the_card_flags(runner_name: str, code: str, whole: str) -> None:
     reads the flag either way: the whole-test reason, or what it uses."""
     from seamspec.core import testview
 
-    view = testview.analyze(code, runner_name)
+    view = testview.analyze(code, READS[runner_name])
     assert (view.whole or (f"it uses {', '.join(sorted(view.outside))}" if view.outside else "")) == whole
     assert not view.outside or bool(view.outside_lines) != bool(view.whole)  # its lines, or the whole test
 
@@ -884,7 +887,7 @@ def test_the_lines_that_reach_outside(runner_name: str, code: str, lines: list[i
     """ADR-20261208-e4a1: the import, and every expression that uses what it binds, over all its lines."""
     from seamspec.core import testview
 
-    view = testview.analyze(code, runner_name)
+    view = testview.analyze(code, READS[runner_name])
     assert view.outside_lines == lines and view.whole == ""
 
 
@@ -944,7 +947,7 @@ def test_a_use_that_is_not_a_direct_call_shows_the_whole_test(runner_name: str, 
     line, so a list of lines could leave out the one that matters."""
     from seamspec.core import testview
 
-    view = testview.analyze(code, runner_name)
+    view = testview.analyze(code, READS[runner_name])
     assert view.whole.startswith("it uses ") and view.outside_lines == []
 
 
@@ -977,7 +980,7 @@ def test_x(tmp_path):
     Repo().push()
     assert tmp_path.exists()
 """
-    assert testview.analyze(code, "pytest").outside_lines == [1, 5, 9, 14, 18, 19, 20, 21, 22, 23]
+    assert testview.analyze(code, "test_x.py").outside_lines == [1, 5, 9, 14, 18, 19, 20, 21, 22, 23]
 
 
 def test_a_long_list_of_outside_lines_is_cut_with_a_count(in_repo: Path) -> None:

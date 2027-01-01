@@ -123,9 +123,16 @@ def identity_warning(identity: str) -> str | None:
 
 
 def proposed_path(cfg: Config, runner: str, inv_id: str) -> str:
-    """Proposed harnesses wait outside every test tree (§12A.5)."""
-    filename = cfg.runners[runner].filename.format(id=inv_id)
+    """Proposed harnesses wait outside every test tree (§12A.5), in a folder of their own."""
+    filename = PurePosixPath(cfg.runners[runner].filename.format(id=inv_id)).name
     return str(PurePosixPath(PROPOSED_DIR.as_posix()) / inv_id / filename)
+
+
+def _tidy(harness: Path, inv_id: str) -> None:
+    """Remove the folder a test left, when it is the rule's own (Go: `internal/seamspec/<id>/`) and empty."""
+    if inv_id in harness.parent.name:
+        with contextlib.suppress(OSError):
+            harness.parent.rmdir()
 
 
 def _move(src: Path, dst: Path) -> None:
@@ -157,6 +164,7 @@ def harness_in_place(store: Store, cfg: Config, inv: Invariant, code: bytes | No
         yield inv.model_copy(update={"verification": inv.verification.model_copy(update={"harness_path": final_rel})})
     finally:
         dst.unlink(missing_ok=True)
+        _tidy(dst, inv.id)
 
 
 # --- agent-side operations -----------------------------------------------------------------------
@@ -616,9 +624,11 @@ def _take_back(store: Store, inv: Invariant, proposed: Path, final: Path) -> Non
         return
     if proposed.exists() or where != inv.verification.harness_path:
         final.unlink()
+        _tidy(final, inv.id)
         return
     proposed.parent.mkdir(parents=True, exist_ok=True)
     os.replace(final, proposed)
+    _tidy(final, inv.id)
 
 
 def _record(store: Store, inv_id: str) -> Invariant | None:

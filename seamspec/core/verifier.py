@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import reports
+from . import reports, testview
 from .config import Config, RunnerCfg
 from .hashing import sha256_file, sha256_text
 from .models import Invariant, InvStatus, utcnow
@@ -32,9 +32,16 @@ FINGERPRINTS_REL = Path(".seamspec") / "fingerprints.json"
 LAST_VERIFY_REL = Path(".seamspec") / ".local" / "last_verify.json"
 REPORTS_REL = Path(".seamspec") / ".local" / "reports"
 
-# Everything else (AWS_*, GITHUB_TOKEN, *_API_KEY, PYTEST_ADDOPTS, ...) is dropped (§12.4.7).
+# Everything else (AWS_*, GITHUB_TOKEN, *_API_KEY, PYTEST_ADDOPTS, GOFLAGS, ...) is dropped (§12.4.7).
+# The last two groups say where Go keeps modules, its build cache and what `go env -w` saved: in a container or
+# on Windows, not under HOME.
 BASE_ENV_KEYS = frozenset(
-    {"PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "SHELL", "SYSTEMROOT", "VIRTUAL_ENV", "PYTHONPATH", "NODE_PATH"}
+    {
+        *("PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "SHELL", "SYSTEMROOT"),
+        *("VIRTUAL_ENV", "PYTHONPATH", "NODE_PATH"),
+        *("GOPATH", "GOMODCACHE", "GOCACHE", "XDG_CACHE_HOME", "LOCALAPPDATA"),
+        *("GOENV", "XDG_CONFIG_HOME", "APPDATA"),
+    }
 )
 # The project's own tool folders go ahead of PATH, so `pytest` / `npx` resolve to the project's
 # copies without activating anything: hooks, the desktop app and GUI git clients start with a bare
@@ -108,8 +115,38 @@ def _truncate(text: str, limit: int) -> str:
     return f"{text[:head]}\n... [truncated {len(text) - limit} chars] ...\n{text[-tail:]}"
 
 
+def _beside(root: Path, inv: Invariant) -> str | None:
+    """Anything next to a test that has a folder of its own (Go: one package per rule). Go compiles every file
+    there into the test, so one more could decide what runs, and it reads a fuzz test's inputs from a `testdata`
+    folder there, which no hash covers (Gemini, R23-F07). Names Go skips (`.` and `_`, like `.DS_Store`) don't
+    count, unless the test embeds files: `//go:embed` can name one of those too (Copilot, #145)."""
+    harness = root / inv.verification.harness_path
+    if inv.id not in harness.parent.name or not harness.parent.is_dir():
+        return None
+    embeds = harness.is_file() and b"//go:embed" in harness.read_bytes()
+    others = sorted(
+        f.name for f in harness.parent.iterdir() if f != harness and (embeds or not f.name.startswith((".", "_")))
+    )
+    if not others:
+        return None
+    folder = PurePosixPath(inv.verification.harness_path).parent
+    return f"{inv.id}: {folder} holds more than the rule's test ({', '.join(others)}); remove what doesn't belong"
+
+
+def _go_tests(root: Path, invs: Sequence[Invariant]) -> dict[str, set[str]]:
+    """The tests each rule's file has, as far as it can be read."""
+    found = {}
+    for inv in invs:
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            found[inv.id] = testview.go_tests((root / inv.verification.harness_path).read_text(encoding="utf-8"))
+    return found
+
+
 def check_integrity(root: Path, inv: Invariant) -> str | None:
-    """LOCKED harness and assertion must match the hashes taken at approval."""
+    """LOCKED harness and assertion must match the hashes taken at approval, and a test that has a folder of its
+    own must be alone in it, whatever the rule's status."""
+    if problem := _beside(root, inv):
+        return problem
     if inv.status != InvStatus.LOCKED:
         return None
     harness = root / inv.verification.harness_path
@@ -283,6 +320,7 @@ def _invoke(
     env = runner_env(root, cfg, runner, report_path, first_on_path)
     if "/" not in argv[0] and os.sep not in argv[0]:  # look it up on the run's PATH (Windows ignores env PATH)
         argv[0] = shutil.which(argv[0], path=env.get("PATH", "")) or argv[0]
+    go_tests = _go_tests(root, invs) if runner.report == "go-test-json" else {}  # read before any code runs
 
     start = time.monotonic()
     try:
@@ -327,12 +365,15 @@ def _invoke(
     stdout = stdout or ""
     attributed: reports.Attribution | None = None
     checks: dict[str, list[reports.FailedCheck]] = {}
+    never_ran: dict[str, list[str]] = {}
     if runner.report == "junit":
         # Both streams: a `cmd` that wraps pytest may send its output to stderr (Copilot on #141)
         cut_short = reports.stopped_early(stdout) or reports.stopped_early(stderr or "")
         attributed = None if cut_short else reports.junit(report_path, ids)
         checks = reports.junit_checks(report_path, ids)
     elif runner.report == "go-test-json":
+        checks = reports.go_test_checks(stdout, {i.id: i.verification.harness_path for i in invs})
+        never_ran = reports.go_never_ran(stdout, go_tests)
         attributed, stdout = reports.go_test_json(stdout, ids)
 
     output = stdout + (("\n" + stderr) if stderr else "")
@@ -349,7 +390,8 @@ def _invoke(
             )
     else:
         failed, empty = attributed
-        bad = failed | empty
+        partial = {i: names for i, names in never_ran.items() if i not in failed | empty}
+        bad = failed | empty | set(partial)
         passed = proc.returncode == 0 and not bad
         failed_ids = sorted(bad) if bad else None  # nothing attributed on a failure = unknown
         if empty:
@@ -358,6 +400,10 @@ def _invoke(
                 checks[inv_id] = [
                     reports.FailedCheck(None, "ran no tests, or skipped every test (counts as a failure)")
                 ]
+        for inv_id, names in sorted(partial.items()):
+            message = f"{', '.join(names)} never ran (counts as a failure)"
+            output += f"\n{inv_id}: {message}"
+            checks[inv_id] = [reports.FailedCheck(None, message)]
     output = _truncate(output, cfg.verify.max_output_chars)
     return RunnerResult(
         name,
@@ -377,12 +423,12 @@ def run(
     invariants: list[Invariant],
     deadline: float | None = None,
     fingerprints: dict[str, str] | None = None,
-    first_on_path: Sequence[str] = (),
+    first_on_path: Mapping[str, Sequence[str]] | None = None,
 ) -> VerifyReport:
     """Verify `invariants`. `deadline` is a time.monotonic() value: hooks pass
     now + verify.stop_deadline_seconds; pre-commit and CI pass None (no deadline, always the full set).
     `fingerprints` overrides the committed fingerprints.json (used by approve, §19.8).
-    `first_on_path`: folders put first on the runners' PATH (red-green only, §11.4)."""
+    `first_on_path`: for each runner, folders put first on its PATH (red-green and the commit check, §11.4)."""
     report = VerifyReport(passed=True)
     report.config_failures = check_fingerprints(root, cfg, fingerprints)
 
@@ -413,7 +459,8 @@ def run(
             )
             continue
 
-        result = _invoke(root, cfg, name, runner, invs, deadline, first_on_path)
+        first = (first_on_path or {}).get(name, ())
+        result = _invoke(root, cfg, name, runner, invs, deadline, first)
         # Fallback attribution (§12A.4): rerun each harness alone, while time remains.
         if (
             not result.passed
@@ -424,7 +471,7 @@ def run(
             alone: list[str] = []
             no_report = result.no_report  # stays true when no rule alone explains it (Copilot on #143)
             for inv in invs:
-                single = _invoke(root, cfg, name, runner, [inv], deadline, first_on_path)
+                single = _invoke(root, cfg, name, runner, [inv], deadline, first)
                 if single.incomplete:
                     alone = []  # out of time: keep the group result unattributed
                     result.no_report = no_report

@@ -9,6 +9,8 @@ own test. It shows what is asserted, not whether that is enough.
   assert or the word in a string doesn't count. A check made through a helper function isn't
   recognised, which is why "no checks found" is worded as a prompt to look, not as a verdict.
 - vitest: lines containing `expect(`, found by a plain scan and labeled as such.
+- Go: `t.Error`, `t.Fatal` and the like, each with the `if` it stands under (that is the condition), and calls of
+  testify's `assert` and `require`. Also a plain scan, with comments and strings told apart.
 """
 
 from __future__ import annotations
@@ -16,6 +18,9 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+
+from .runners import language
 
 LONG_TEST_LINES = 80
 CHECK_TEXT_MAX = 110
@@ -108,6 +113,7 @@ class TestView:
     lines: list[str]
     checks: list[Check] = field(default_factory=list)
     parsed: bool = True  # False: the checks come from a plain text scan, not from a parse
+    scanned: bool = True  # False: SeamSpec can't read the language at all
     warnings: list[str] = field(default_factory=list)
     outside: set[str] = field(default_factory=set)  # network / other-program modules or calls it uses
     # The lines that import or use them (1-based), shown on the card instead of the whole test
@@ -122,6 +128,11 @@ class TestView:
     def facts(self) -> str:
         n, c = len(self.lines), len(self.checks)
         return f"{n} line{'s' if n != 1 else ''} · {c} check{'s' if c != 1 else ''}"
+
+
+def _lines(code: str) -> list[str]:
+    """Only at `\\n`, as compilers count lines. `splitlines` also splits at characters that can be in a string."""
+    return code.removesuffix("\n").split("\n") if code else []
 
 
 def _one_line(text: str, limit: int = CHECK_TEXT_MAX) -> str:
@@ -454,11 +465,149 @@ def _outside_warning(view: TestView, modules: set[str]) -> None:
         view.warnings.append(f"it uses {names}: a behavior test rarely needs the network or other programs")
 
 
-def analyze(code: str, runner: str) -> TestView:
-    """Read a rule test. `runner` is the configured runner's name: `vitest` is scanned as
-    JavaScript / TypeScript, anything else is parsed as Python."""
-    view = TestView(lines=code.splitlines())
-    (_javascript if runner == "vitest" else _python)(code, view)
+# Comments, and the three kinds of Go literal that can hold anything.
+_GO_TOKEN = re.compile(
+    r"""(?P<comment>//[^\n]*|/\*.*?\*/)|(?P<quoted>"(?:\\.|[^"\\\n])*"|`[^`]*`|'(?:\\.|[^'\\\n])+')""", re.DOTALL
+)
+_GO_T = re.compile(r"\b(\w+)\s+(?:\*testing\.[TBF]|testing\.TB)\b")
+_GO_TEST = re.compile(r"\bfunc\s+((?:Test|Fuzz)\w*)\s*\(\s*(?:\w+\s+)?\*\s*(?:\w+\.)?[TF]\s*,?\s*\)")
+_GO_EXAMPLE_FUNC = re.compile(r"\bfunc\s+(Example\w*)\s*\(\s*\)\s*\{")
+_GO_ASSERT = re.compile(r"(?<![\w.])(?:assert|require)\.[A-Z]\w*\(|(?<![\w.])Expect\(")
+# An example fails when what it prints differs from this comment.
+_GO_EXAMPLE = re.compile(r"\s*((?:Unordered )?output:)", re.IGNORECASE)
+# These, and everything under `net/` except what only reads addresses and messages.
+GO_OUTSIDE = {"net", "crypto/tls", "log/syslog", "os/exec", "syscall", "plugin", "C"}
+GO_NET_DATA = {"net/url", "net/netip", "net/mail"}
+# What tests of HTTP handlers use of these, without any connection. Anything else of them may reach the network.
+_GO_LOCAL = {
+    "net/http": re.compile(
+        r"Status\w+|Method\w+|Handler|HandlerFunc|ResponseWriter|Request|Response|Header|Cookie|SetCookie|Error|"
+        r"NewRequest|NewRequestWithContext|NewServeMux|ServeMux|NoBody|NotFound|NotFoundHandler|Redirect"
+    ),
+    "net/http/httptest": re.compile(r"NewRecorder|NewRequest|NewRequestWithContext|ResponseRecorder"),
+}
+
+
+def _go(code: str, view: TestView) -> None:
+    view.parsed = False
+    blank = _GO_TOKEN.sub(_js_blank, code)  # same length and lines
+    bare = _lines(blank)
+    names = "|".join(sorted({re.escape(n) for n in _GO_T.findall(blank)} | {"t"}))
+    fails = re.compile(rf"(?<![\w.])(?:{names})\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\(")
+    outputs = _go_outputs(code, blank)
+    for at, line in enumerate(bare):
+        if fails.search(line):
+            start, condition = _go_condition(view.lines, bare, at)
+            view.checks.append(Check(start + 1, _one_line(f"{condition}{view.lines[at].strip()}")))
+        elif _GO_ASSERT.search(line) or at in outputs:
+            view.checks.append(Check(at + 1, _one_line(view.lines[at])))
+    _outside_warning(view, _go_outside(code, blank))
+
+
+def _go_condition(lines: list[str], bare: list[str], at: int) -> tuple[int, str]:
+    """The `if` (or `case`, or `else`) that line `at` stands directly under, as (its line, "if … → "). Go code is
+    indented by gofmt, so that is the nearest line above that starts further left."""
+    indent = lambda ln: len(ln) - len(ln.lstrip())  # noqa: E731
+    for up in range(at - 1, -1, -1):
+        if bare[up].strip() and indent(bare[up]) < indent(bare[at]):
+            if not re.match(r"\s*(?:if\b|\} else\b|case\b|default:)", bare[up]):
+                break
+            end = next((i for i in range(up, at) if bare[i].rstrip().endswith(("{", ":"))), up)  # over several lines
+            head = " ".join(ln.strip() for ln in lines[up : end + 1]).removeprefix("} ").rstrip("{: ")
+            return up, f"{head} → "
+    return at, ""
+
+
+def _go_named(name: str, kind: str) -> bool:
+    """Go runs `TestX` and `Test_x`, not `Testx`."""
+    return not name.removeprefix(kind)[:1].islower()
+
+
+def _go_outputs(code: str, blank: str) -> dict[int, str]:
+    """The line of each example's `// Output:`, with the example's name. Go compares it only when it starts the
+    last comment of an `Example` function; anywhere else it is an ordinary comment (Gemini, R23-F03), and in a
+    string it is none (R23-F09). `/* Output: 2 */` counts as well (Copilot, #145)."""
+    plain = _GO_TOKEN.sub(lambda m: _js_blank(m) if m["comment"] else m.group(), code)
+    comments = [m.span() for m in _GO_TOKEN.finditer(code) if m["comment"]]
+    found = {}
+    for m in _GO_EXAMPLE_FUNC.finditer(blank):
+        depth, end = 1, m.end()
+        while depth and end < len(blank):
+            depth += {"{": 1, "}": -1}.get(blank[end], 0)
+            end += 1
+        last = [c for c in comments if m.end() <= c[0] and c[1] < end]
+        if not last or not _go_named(m[1], "Example"):
+            continue
+        at = len(last) - 1
+        while at and _go_one_comment(plain, last[at - 1], last[at]):
+            at -= 1
+        start = last[at][0]
+        text = re.sub(r"^\s*//|/\*", lambda x: " " * len(x[0]), code[start : last[-1][1]], flags=re.MULTILINE)
+        if output := _GO_EXAMPLE.match(text):
+            found[code.count("\n", 0, start + output.start(1))] = m[1]
+    return found
+
+
+def _go_one_comment(plain: str, first: tuple[int, int], second: tuple[int, int]) -> bool:
+    """Do two neighbours read as one comment? On the same line, or on the next, unless code stands before the
+    first. `plain`: the code with its comments blanked."""
+    between = plain[first[1] : second[0]]
+    after_code = plain[plain.rfind("\n", 0, first[0]) + 1 : first[0]].strip()
+    return not between.strip() and between.count("\n") <= (0 if after_code else 1)
+
+
+def go_tests(code: str) -> set[str]:
+    """The tests, fuzz tests and checked examples of a Go file: what `go test` runs when nothing leaves one out."""
+    blank = _GO_TOKEN.sub(_js_blank, code)
+    return {n for n in _GO_TEST.findall(blank) if _go_named(n, n[:4])} | set(_go_outputs(code, blank).values())
+
+
+def _go_imports(plain: str, blank: str) -> list[tuple[str, str]]:
+    """(the name it is given, or "", and the path) of each import. Go wants imports before everything else, so
+    every string above the first declaration is one, however the lines are written."""
+    first = re.search(r"\b(?:func|type|var|const)\b", blank)
+    head = plain[: first.start() if first else len(plain)]
+    found = re.findall(r"""(?:(\.|\w+)\s*)?["`]([^"`]+)["`]""", head)  # `import web"net/http"` is valid (R23-F09)
+    return [("" if name == "import" else name, path) for name, path in found]
+
+
+def _go_reaches_out(path: str) -> bool:
+    if path in _GO_LOCAL or path in GO_NET_DATA:
+        return False
+    return path in GO_OUTSIDE or path.startswith(("net/", "golang.org/x/net/", "golang.org/x/sys/")) or "\\" in path
+
+
+def _go_outside(code: str, blank: str) -> set[str]:
+    """The imports that reach the network or other programs, and `os.StartProcess`."""
+    plain = _GO_TOKEN.sub(lambda m: _js_blank(m) if m["comment"] else m.group(), code)
+    imports = _go_imports(plain, blank)
+    used = {path for _, path in imports if _go_reaches_out(path)}
+    for name, path in imports:
+        if path in _GO_LOCAL:
+            calls = re.findall(rf"(?<![\w.]){re.escape(name or path.rpartition('/')[2])}\s*\.\s*(\w+)", blank)
+            if name == "." or not all(_GO_LOCAL[path].fullmatch(c) for c in calls):
+                used.add(path)
+        elif path == "os":
+            prefix = "" if name == "." else rf"{re.escape(name or 'os')}\s*\.\s*"
+            if re.search(rf"(?<![\w.]){prefix}StartProcess\b", blank):
+                used.add("os.StartProcess")
+    return used
+
+
+_READERS = {"python": _python, "javascript": _javascript, "go": _go}
+
+
+def analyze(code: str, path: str) -> TestView:
+    """Read a rule test. Its file's ending says how: Python is parsed, JavaScript / TypeScript and Go are
+    scanned as text. SeamSpec can't read any other language, so the whole test is shown."""
+    view = TestView(lines=_lines(code))
+    if (reader := _READERS.get(language(path))) is None:
+        view.parsed = False
+        view.scanned = False
+        view.whole = f"SeamSpec can't read {PurePosixPath(path).suffix or 'this kind of'} files"
+        view.warnings.append(f"{view.whole}, so it can't say what this test checks: read the whole test")
+        return view
+    reader(code, view)
     if view.outside and not view.outside_lines:  # its lines couldn't be pinned down: show it all
         view.whole = view.whole or f"it uses {', '.join(sorted(view.outside))}"
     if not view.checks:

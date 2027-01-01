@@ -39,9 +39,9 @@ def test_init_command(tmp_path: Path) -> None:
 
 
 def test_init_reports_unsupported_language(tmp_path: Path) -> None:
-    (tmp_path / "go.mod").write_text("module x")
+    (tmp_path / "Cargo.toml").write_text("")
     result = runner.invoke(app, ["init", "--path", str(tmp_path)])
-    assert "go detected; support arrives in v0.2" in result.output
+    assert "cargo detected; SeamSpec doesn't support it yet" in result.output
 
 
 def test_init_says_which_lines_it_kept(tmp_path: Path) -> None:

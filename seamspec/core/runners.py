@@ -3,15 +3,29 @@
 from __future__ import annotations
 
 import json
+import re
 import tomllib
 from dataclasses import dataclass, field
 from importlib.resources import files
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Literal
 
-from .config import RunnerCfg
+from .config import Config, RunnerCfg
 
-V01_PRESETS = ("pytest", "vitest")
-LATER_PRESETS = ("jest", "go", "cargo")  # detected, but supported from v0.2
+PRESETS = ("pytest", "vitest", "go")
+LATER_PRESETS = ("jest", "cargo")  # detected, but not supported yet
+
+Language = Literal["python", "javascript", "go", "other"]
+JS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+
+
+def language(path: str) -> Language:
+    """The language of a rule test, from its file's ending: what its card, hints and CI steps go by. Never the
+    runner's name, which a project chooses."""
+    suffix = PurePosixPath(path).suffix
+    return (
+        "python" if suffix == ".py" else "javascript" if suffix in JS_SUFFIXES else "go" if suffix == ".go" else "other"
+    )
 
 
 def _templates():
@@ -30,8 +44,8 @@ def preset(name: str) -> RunnerCfg:
 
 @dataclass
 class Detection:
-    runners: list[str] = field(default_factory=list)  # v0.1 presets to enable
-    unsupported: list[str] = field(default_factory=list)  # found, but not supported until v0.2
+    runners: list[str] = field(default_factory=list)  # presets to enable
+    unsupported: list[str] = field(default_factory=list)  # found, but not supported yet
     notes: list[str] = field(default_factory=list)
 
 
@@ -64,13 +78,25 @@ def detect(root: Path) -> Detection:
     if "jest" in deps:
         found.unsupported.append("jest")
     elif (root / "package.json").is_file() and "vitest" not in deps:
-        found.notes.append("package.json found without vitest; v0.1 supports vitest for JS/TS.")
+        found.notes.append("package.json found without vitest, the runner SeamSpec supports for JS/TS.")
 
     if (root / "go.mod").is_file():
-        found.unsupported.append("go")
+        found.runners.append("go")
+    elif (root / "go.work").is_file():
+        found.notes.append(
+            "go.work found without a go.mod next to it. SeamSpec runs Go tests from a module's own folder: "
+            "run `seamspec init` in the folder with the go.mod."
+        )
     if (root / "Cargo.toml").is_file():
         found.unsupported.append("cargo")
     return found
+
+
+def not_configured(found: Detection, cfg: Config) -> list[str]:
+    """Detected runners an existing config.toml has nothing for: no runner whose tests are in that language.
+    `init` keeps the file as it is, so it says what to add."""
+    have = {language(r.filename) for r in cfg.runners.values()}
+    return [name for name in found.runners if language(preset(name).filename) not in have]
 
 
 # --- hints for agents writing rule tests (§12A.6, ADR-20261011-e7c5) ---------------------------------
@@ -166,8 +192,51 @@ def seamspec_pythonpath(root: Path) -> list[str]:
     return out
 
 
-def import_hint(root: Path, runner: str) -> str | None:
-    """How a rule test for this runner imports the project's code."""
+def go_module(root: Path) -> str | None:
+    """The module path in go.mod: what every import of the project's own code starts with."""
+    try:
+        text = (root / "go.mod").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    found = re.search(r'^module\s+["`]?([^\s"`]+)', text, re.MULTILINE)
+    return found[1] if found else None
+
+
+def _go_package(root: Path) -> str | None:
+    """The folder of one package a rule test can import ("." for the root), to use as an example."""
+    for folder in (root, *sorted(d for d in root.glob("*") if d.is_dir()), *sorted(root.glob("*/*/"))):
+        parts = folder.relative_to(root).parts
+        if any(p.startswith((".", "_")) or p in ("vendor", "testdata", "node_modules", "seamspec") for p in parts):
+            continue
+        if "internal" in parts[1:]:  # `cmd/internal` is only for code under cmd/ (Copilot, #145)
+            continue
+        for file in sorted(f for f in folder.glob("*.go") if not f.name.endswith("_test.go"))[:1]:
+            try:
+                found = re.search(r"^package\s+(\w+)", file.read_text(encoding="utf-8"), re.MULTILINE)
+            except (OSError, ValueError):
+                continue
+            if found and found[1] != "main":
+                return folder.relative_to(root).as_posix()
+    return None
+
+
+def _go_hint(root: Path) -> str:
+    module, package = go_module(root) or "<module path from go.mod>", _go_package(root)
+    example = module if package in (None, ".") else f"{module}/{package}"
+    return (
+        f'Import project packages by their module path, e.g. `import "{example}"`, and use what they export: each '
+        "rule is a package of its own (`package seamspec`), in one file, so it can't share helpers with another "
+        "rule. A `main` package can't be imported, nor one in an `internal` folder further down "
+        "(`cmd/internal`): move the code to a package of its own, or test the program by "
+        "running it. Format the test with gofmt (tabs, sorted imports) before you propose it: a locked test can't "
+        "be reformatted, and `seamspec verify --proposed` refuses one that isn't."
+    )
+
+
+def import_hint(root: Path, runner: str, filename: str = "") -> str | None:
+    """How a rule test for this runner, in a file called `filename`, imports the project's code."""
+    if language(filename) == "go":
+        return _go_hint(root)
     if runner == "vitest":
         return (
             "Import project code with paths relative to tests/seamspec/, e.g. `../../src/queue`; "

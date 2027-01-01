@@ -28,7 +28,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -36,7 +36,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from . import venvcopy
 from .config import Config
 from .models import Invariant
-from .redgreen import LINKED, applied_marker, editable_install, shim_runner, starts_without_python
+from .redgreen import LINKED, applied_marker, editable_install, python_on_path, shim_runner, starts_without_python
 
 LEDGER = ".seamspec"
 LOCAL = ".local"
@@ -53,9 +53,9 @@ class Snapshot:
     shims: Path
     redirected: bool  # a start-script copy is first on the runners' PATH
     must_redirect: bool  # an editable install: a runner's run only counts if its redirect ran
-    first_on_path: list[str] = field(default_factory=list)
+    first_on_path: dict[str, Sequence[str]] = field(default_factory=dict)  # for each runner (Copilot, #145)
     evidence: dict[str, str] = field(default_factory=dict)  # runner -> the file its redirect writes
-    no_python: set[str] = field(default_factory=set)  # runners known not to start Python
+    no_python: set[str] = field(default_factory=set)  # runners that aren't Python; one their tests start has a stand-in
 
     def unredirected(self, runners: Collection[str]) -> list[str]:
         """Of `runners`, the ones that may import Python code and have no redirect."""
@@ -213,17 +213,19 @@ def _prepare(root: Path, cfg: Config, top: Path, prefix: str, tmp: Path, harness
     shims = tmp / "bin"
     venvcopy.link_or_copy(root, snap_root, LINKED, shims, top, copy)
     evidence: dict[str, str] = {}
-    first_on_path: list[str] = []
+    first_on_path: dict[str, Sequence[str]] = {}
     no_python: set[str] = set()
     for name in cfg.runners:
         if shim := shim_runner(cfg, name, snap_root, shims, top, copy):
-            first_on_path += [p for p in shim.first_on_path if p not in first_on_path]
+            first_on_path[name] = shim.first_on_path
             if shim.covered:
                 evidence[name] = applied_marker(shim.script)
-        elif starts_without_python(cfg, name, snap_root, top, root):
-            no_python.add(name)
+        elif starts_without_python(cfg, name, snap_root, top, root, copy):
+            first_on_path[name], complete = python_on_path(cfg, name, snap_root, shims, top, copy)
+            if complete:
+                no_python.add(name)
     must_redirect = editable_install(root, top, os.environ)
-    redirected = bool(first_on_path)
+    redirected = any(first_on_path.values())
     return Snapshot(snap_root, shims, redirected, must_redirect, first_on_path, evidence, no_python)
 
 

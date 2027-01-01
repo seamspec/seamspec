@@ -228,7 +228,11 @@ def test_node_runners_need_no_redirect(tmp_path: Path) -> None:
         (bin_dir / name).chmod(0o755)
     cfg = Config(runners={n: RunnerCfg(cmd=[n], filename="test_{id}.py", env={"PATH": str(bin_dir)}) for n in scripts})
     repo = tmp_path / "repo"
-    assert [n for n in scripts if redgreen.starts_without_python(cfg, n, tmp_path, repo)] == ["npx", "jest", "bunx"]
+    assert [n for n in scripts if redgreen.starts_without_python(cfg, n, tmp_path / "snap", repo)] == [
+        "npx",
+        "jest",
+        "bunx",
+    ]
 
 
 def test_a_node_script_in_the_repository_itself_gets_no_exemption(tmp_path: Path) -> None:
@@ -246,6 +250,15 @@ def test_a_node_script_in_the_repository_itself_gets_no_exemption(tmp_path: Path
     )
     assert not redgreen.starts_without_python(cfg, "local", tmp_path / "snap", repo)
     assert redgreen.starts_without_python(cfg, "dep", tmp_path / "snap", repo)
+    # Nor does one in the copy: `./go` there can start the real virtualenv by its full path (Copilot on #145).
+    copy = tmp_path / "copy"
+    for rel in ("go", "app/go", "app/node_modules/.bin/vitest"):
+        (copy / rel).parent.mkdir(parents=True, exist_ok=True)
+        (copy / rel).write_text("#!/bin/sh\n" if rel.endswith("go") else "#!/usr/bin/env node\n")
+    commands = {"here": "./go", "above": "../go", "committed": "node_modules/.bin/vitest"}
+    cfg = Config(runners={n: RunnerCfg(cmd=[c], filename="t_{id}.go") for n, c in commands.items()})
+    got = [n for n in commands if redgreen.starts_without_python(cfg, n, copy / "app", repo, repo / "app", copy)]
+    assert got == ["committed"]
 
 
 def test_a_dependency_of_a_project_in_a_subfolder_still_counts_as_node(tmp_path: Path) -> None:

@@ -47,7 +47,7 @@ SUPERSEDE_HINT = (
 )
 DECLINED_HINT = "Fix the regression: a person already decided to keep these rules."
 NOT_STARTED_HINT = (
-    "No check failed: these tests stopped with an error (while importing, setting up or tearing down), "
+    "No check failed: these tests stopped with an error (while compiling, importing, setting up or tearing down), "
     "couldn't be started, or left no complete report, so this may not be a behavior change. Fix the error shown "
     "above. If it comes from your change to code the test imports (a rename, a removed function, code that ends the "
     "whole run), treat it as a regression. Don't call request_supersede for a setup problem."

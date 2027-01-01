@@ -37,6 +37,7 @@ from .config import Config
 from .hashing import sha256_bytes
 from .lifecycle import LifecycleError, harness_in_place
 from .models import Invariant
+from .reports import FailedCheck
 from .root import CONFIG_REL
 from .store import Store
 
@@ -46,7 +47,8 @@ LINKED = (".venv", "venv", "node_modules")
 
 # What a HEAD failure looks like when the code under test simply isn't there yet (dogfooding #9,
 # ADR-20261013-a5d3): the test can't import or find what it tests. Matched against the first line
-# of each failure in the runner's report, never against terminal output.
+# of each failure in the runner's report, never against terminal output. A test that didn't compile there
+# (`FailedCheck.not_built`) is the same: it compiles with the change, and nothing ran without it.
 MISSING_CODE = re.compile(
     r"^(ModuleNotFoundError|ImportError|FileNotFoundError|NameError)\b"
     r"|^AttributeError: (partially initialized )?(module|type object) .*\bhas no attribute\b"
@@ -149,16 +151,19 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
         )
         try:
             shim = shim_runner(cfg, inv.verification.runner, wt_root, shims, top_dir, wt)
-            before = verifier.run(
-                wt_root, cfg, [staged_head], fingerprints=prints, first_on_path=shim.first_on_path if shim else ()
-            )
+            path, complete = python_on_path(cfg, inv.verification.runner, wt_root, shims, top_dir, wt)
+            first = {inv.verification.runner: shim.first_on_path if shim else path}
+            before = verifier.run(wt_root, cfg, [staged_head], fingerprints=prints, first_on_path=first)
         except OSError as exc:
             return RedGreen("n/a", f"couldn't run the test against HEAD: {exc}")
         if shim and not (shims / APPLIED).exists():
             # The copied start script didn't get through its first lines, so a failure here says
             # nothing about the test. Never read that as "fails without your change".
             return RedGreen("n/a", "the test runner couldn't be started for the last commit's code")
-        proved = shim and shim.covered and (shims / applied_marker(shim.script)).exists()
+        if shim:
+            proved = shim.covered and (shims / applied_marker(shim.script)).exists()
+        else:  # Go or Node: not a Python that could import today's code (Gemini, R23-F02)
+            proved = complete and starts_without_python(cfg, inv.verification.runner, wt_root, top_dir, root, wt)
         if editable_install(root, top_dir, os.environ) and not proved:
             return RedGreen("n/a", "this project is installed in editable mode, and the test couldn't be pointed at "
                             "the last commit's code")  # fmt: skip
@@ -171,8 +176,9 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
         return RedGreen("n/a", "the test couldn't run against HEAD")
     if before.passed:
         return RedGreen("no", "it passes on HEAD too: fine if it protects behavior that already existed")
-    said = _head_failures(before, inv.id)
-    if said and all(MISSING_CODE.search(message) for message in said):
+    failures = _head_failures(before, inv.id)
+    said = [check.message for check in failures]
+    if said and all(check.not_built or MISSING_CODE.search(check.message) for check in failures):
         return RedGreen(
             "yes",
             f"the last commit doesn't have what this test needs: {_cut(said[0])}. Expected for new code, but it "
@@ -184,9 +190,9 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
     return RedGreen("yes", f"it fails on HEAD and passes with your change{on_head}")
 
 
-def _head_failures(report: verifier.VerifyReport, inv_id: str) -> list[str]:
-    """The first line of each failure of this test on HEAD, when the runner's report gives them."""
-    return [check.message for result in report.results for check in result.checks.get(inv_id, [])]
+def _head_failures(report: verifier.VerifyReport, inv_id: str) -> list[FailedCheck]:
+    """Each failure of this test on HEAD, when the runner's report gives them."""
+    return [check for result in report.results for check in result.checks.get(inv_id, [])]
 
 
 def _cut(text: str) -> str:
@@ -269,35 +275,49 @@ def shim_runner(cfg: Config, name: str, wt_root: Path, shims: Path, top: Path, w
     source = stand_in / "bin" / Path(os.path.realpath(script)).name  # a link may have another name
     if not write_shim(source, shims, top, wt, real, stand_in, script.name):
         return None
-    env = verifier.runner_env(wt_root, cfg, cfg.runners[name], wt_root / verifier.REPORTS_REL / f"{name}.xml")
-    path, complete = venvcopy.on_path(env.get("PATH", ""), wt_root, shims, top, wt)
+    path, complete = python_on_path(cfg, name, wt_root, shims, top, wt)
     runs_tests = RUNS_TESTS.search(source.read_text(encoding="utf-8")) is not None
     covered = runs_tests and complete and not venvcopy.linked_without_stand_in(wt_root)
     return Shim(script.name, (str(shims), *path), covered)
 
 
-def starts_without_python(cfg: Config, name: str, wt_root: Path, top: Path, root: Path | None = None) -> bool:
-    """True only when runner `name` is known not to start Python: its start script runs Node (npx,
-    vitest, jest), so an editable Python install can't hand it the working tree's code. Anything else,
-    a binary, `python -m`, `uv run`, may import the project's Python code. A start script inside the
-    repository `top` itself (not the `node_modules` or virtualenv of `top` or of the SeamSpec project
-    `root` inside it) gets no exemption: started by that path, it would run the working tree's copy
-    and import beside it (#101)."""
+def python_on_path(cfg: Config, name: str, wt_root: Path, shims: Path, top: Path, wt: Path) -> tuple[list[str], bool]:
+    """What goes first on runner `name`'s PATH so that a Python its tests start, whatever language they are in,
+    imports the copy's code too; and False when a virtualenv there has no stand-in (Copilot, #145)."""
+    env = verifier.runner_env(wt_root, cfg, cfg.runners[name], wt_root / verifier.REPORTS_REL / f"{name}.xml")
+    return venvcopy.on_path(env.get("PATH", ""), wt_root, shims, top, wt)
+
+
+def starts_without_python(
+    cfg: Config, name: str, wt_root: Path, top: Path, root: Path | None = None, wt: Path | None = None
+) -> bool:
+    """True only when runner `name` itself is known not to be Python (`python_on_path` is for one that its tests
+    start): its start script runs Node (npx, vitest, jest) or it is the go command (the program or a version
+    manager's shell script, never the runner's name in config.toml), so an editable Python install can't hand it
+    the working tree's code. Anything else, another binary, `python -m`, `uv run`, may import the project's Python
+    code. A start script inside the repository `top` itself (not the `node_modules` or virtualenv of `top` or of
+    the SeamSpec project `root` inside it) gets no exemption: started by that path, it would run the working
+    tree's copy and import beside it (#101). Nor does one in the copy `wt` (`./go`): it can start the real
+    virtualenv by its full path (Copilot, #145)."""
     script = _start_script(cfg, name, wt_root)
     if script is None:
         return False
-    real, repo = os.path.realpath(script), os.path.realpath(top)
-    deps = [os.path.realpath(base / d) for base in dict.fromkeys([top, root or top]) for d in LINKED]
-    if real.startswith(repo + os.sep) and not any(real.startswith(d + os.sep) for d in deps):
+    real, trees = os.path.realpath(script), [top, wt or wt_root]
+    deps = [os.path.realpath(base / d) for base in dict.fromkeys([*trees, root or top, wt_root]) for d in LINKED]
+    inside = any(real.startswith(os.path.realpath(t) + os.sep) for t in trees)
+    if inside and not any(real.startswith(d + os.sep) for d in deps):
         return False
     try:
         with script.open("rb") as f:
             first = f.readline(256)
     except OSError:
         return False
+    go = script.name in ("go", "go.exe")
+    if not first.startswith(b"#!"):
+        return go
     if any(c in first for c in (b"'", b'"', b"\\")):  # quoting we don't parse: no exemption (#101)
         return False
-    return first.startswith(b"#!") and _interpreter(first) in ("node", "nodejs", "bun", "deno")
+    return _interpreter(first) in (("sh", "bash", "dash", "zsh") if go else ("node", "nodejs", "bun", "deno"))
 
 
 def _interpreter(first: bytes) -> str:

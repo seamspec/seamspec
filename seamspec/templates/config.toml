@@ -12,7 +12,7 @@ stop_all_threshold = 100       # auto: run all LOCKED below this count, scoped a
 isolate_on_failure = 10        # rerun up to N harnesses one at a time when a group can't be attributed
 
 # Runners were generated from the languages detected in this repo (§12A.7).
-# v0.1 ships pytest and vitest; jest, go, cargo and custom arrive in v0.2.
+# Presets: pytest, vitest and go. jest, cargo and custom come next.
 {{runners}}
 
 [hooks]

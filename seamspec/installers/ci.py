@@ -13,7 +13,8 @@ from importlib.resources import files
 from pathlib import Path
 
 from .. import __version__
-from ..core.config import Config
+from ..core.config import Config, RunnerCfg
+from ..core.runners import language
 from ..core.store import atomic_write
 
 WORKFLOW_REL = ".github/workflows/seamspec.yml"
@@ -60,6 +61,11 @@ def _toolchain(root: Path, cfg: Config) -> list[str]:
     if "vitest" in cfg.runners:
         steps += ["      - uses: actions/setup-node@v4", "        with:", "          node-version: 22"]
         steps += ["      - run: npm ci" if (root / "package-lock.json").is_file() else "      - run: npm install"]
+    if any(language(r.filename) == "go" for r in cfg.runners.values()):
+        steps += ["      - uses: actions/setup-go@v5", "        with:"]
+        steps += [
+            "          go-version-file: go.mod" if (root / "go.mod").is_file() else "          go-version: stable"
+        ]
     if not steps:
         steps = ["      # Install your project's toolchain and dependencies here, so the rule tests can run."]
     return steps
@@ -83,13 +89,25 @@ def install_workflow(root: Path, cfg: Config) -> str:
 PLACEHOLDER_OWNER = "@your-team/leads"
 
 
+def _owned(runner: RunnerCfg) -> str:
+    """Where this runner's rule tests are: the folder when it is SeamSpec's own, else only the tests
+    (`/tests/seamspec_inv_*.rs`), since the project's own may be beside them (Gemini, R21-F07)."""
+    folder = runner.harness_dir.strip("/")
+    if folder.startswith(".seamspec") or "seamspec" in folder.rpartition("/")[2]:
+        return f"/{folder}/"
+    return f"/{runner.protect_glob()}"
+
+
 def owner_lines(cfg: Config, owners: dict[str, str] | None = None) -> list[str]:
-    """`/.seamspec/` plus each runner's harness folder (§12A.5). `owners`: the reviewers already
-    written in the block, by folder; a new folder gets the ones on the block's first line."""
-    dirs = ["/.seamspec/", *(f"/{r.harness_dir.strip('/')}/" for r in cfg.runners.values())]
+    """`/.seamspec/` plus each runner's rule tests (§12A.5). `owners`: the reviewers already
+    written in the block, by folder; a new folder gets the ones on the block's first line. An entry that older
+    versions wrote for the whole folder passes its reviewers on to the narrower one (Copilot, #145)."""
+    dirs = {"/.seamspec/": "/.seamspec/"}  # entry -> the folder it is in
+    for runner in cfg.runners.values():
+        dirs.setdefault(_owned(runner), f"/{runner.harness_dir.strip('/')}/")
     owners = owners or {}
     fallback = next(iter(owners.values()), PLACEHOLDER_OWNER)
-    return [f"{d} {owners.get(d, fallback)}" for d in dict.fromkeys(dirs)]
+    return [f"{d} {owners.get(d) or owners.get(folder) or fallback}" for d, folder in dirs.items()]
 
 
 # Any `# seamspec:begin` line opens the block: a find-and-replace of the placeholder changes its words too.

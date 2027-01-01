@@ -20,9 +20,11 @@ from .core import (
     braindump,
     catches,
     failtext,
+    formatting,
     journal,
     lifecycle,
     requests,
+    runners,
     snapshot,
     specdoc,
     tree,
@@ -312,10 +314,17 @@ def init(
     found = report.detection
     typer.echo(
         "Runners: "
-        + (", ".join(found.runners) or "none detected (presets left commented out in .seamspec/config.toml)")
-    )
+        + (", ".join(r for r in found.runners if r not in report.not_configured)
+           or ("none set up" if report.not_configured
+               else "none detected (presets left commented out in .seamspec/config.toml)"))
+    )  # fmt: skip
+    for name in report.not_configured:
+        typer.echo(f"  note: {name} detected, but .seamspec/config.toml has no runner for it. To protect that code "
+                   "too, add this to the file, then rerun `seamspec init`:")  # fmt: skip
+        for line in runners.preset_toml(name).splitlines():
+            typer.echo(f"    {line}")
     for name in found.unsupported:
-        typer.echo(f"  note: {name} detected; support arrives in v0.2 (SPEC §12A.2)")
+        typer.echo(f"  note: {name} detected; SeamSpec doesn't support it yet (SPEC §12A.2)")
     for note in found.notes:
         typer.echo(f"  note: {note}")
     if report.hook is not None:
@@ -1157,6 +1166,7 @@ def verify(
             raise _fail("automatic test runs aren't allowed on this machine. Re-run `seamspec init`.")
 
     problems = journal.unjournaled_changes(store) if gate else []
+    unformatted: dict[str, str] = {}
     staged = False
     try:
         if proposed:
@@ -1172,7 +1182,12 @@ def verify(
                     one = verifier.run(root, cfg, [placed])
                 report.results += one.results
                 report.config_failures = one.config_failures
-            report.passed = not report.config_failures and all(r.passed for r in report.results)
+                report.integrity_failures += one.integrity_failures  # a file beside a Go test (Copilot, #145)
+                if diff := formatting.unformatted(inv.verification.harness_path, _harness_bytes(root, inv), root):
+                    unformatted[inv.id] = diff
+            report.passed = not (report.config_failures or report.integrity_failures) and all(
+                r.passed for r in report.results
+            )
         else:
             locked = [i for i in store.load_all("inv") if isinstance(i, Invariant) and i.status == InvStatus.LOCKED]
             total = len(locked)
@@ -1190,18 +1205,27 @@ def verify(
     except (RecordError, KeyError, lifecycle.LifecycleError) as exc:
         raise _fail(str(exc)) from None
 
-    ok = report.passed and not problems
+    ok = report.passed and not problems and not unformatted
     if gate and not ok:  # the commit check refused a commit (ADR-20261018-6e1a)
         catches.record(store, "commit", list(report.failing_ids))
     pending = len([i for i in store.load_all("inv") if i.status == InvStatus.PROPOSED])
     if as_json:
-        typer.echo(json.dumps({**report.to_dict(), "journal_problems": problems, "passed": ok}, indent=2))
+        typer.echo(
+            json.dumps(
+                {**report.to_dict(), "journal_problems": problems, "unformatted": unformatted, "passed": ok}, indent=2
+            )
+        )
     else:
         ran = sum(len(r.invariant_ids) for r in report.results)
         if ok:
             typer.echo(f"SeamSpec: {ran} invariant(s) passed" + (" (on the staged files)." if staged else "."))
         else:
-            typer.echo(_verify_text(store, report, problems, gate, staged), err=gate)
+            if not report.passed or problems:
+                typer.echo(_verify_text(store, report, problems, gate, staged), err=gate)
+            for inv_id, diff in unformatted.items():
+                typer.echo(f"{inv_id}: its test isn't formatted with gofmt. Once locked it can't be reformatted "
+                           "without counting as tampered with, so propose it again formatted (`replace_id`). gofmt "
+                           f"would change:\n{diff}")  # fmt: skip
             if not proposed:
                 not_started = failtext.did_not_start(report) and not problems
                 hint = failtext.NOT_STARTED_HINT if not_started else failtext.REGRESSION_HINT
@@ -1215,6 +1239,13 @@ def verify(
             typer.echo(f"SeamSpec (warning, not blocking): {note}", err=True)
     if not ok:
         raise typer.Exit(1)
+
+
+def _harness_bytes(root: Path, inv: Invariant) -> bytes:
+    try:
+        return (root / inv.verification.harness_path).read_bytes()
+    except OSError:
+        return b""  # gone since it ran
 
 
 def _verify_staged(root: Path, cfg: Any, locked: list[Invariant]) -> verifier.VerifyReport:
