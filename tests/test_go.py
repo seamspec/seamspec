@@ -15,8 +15,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from seamspec import review
-from seamspec.cli import app
+from seamspec import brief, chat_review, review
+from seamspec.cli import _verify_staged, app
 from seamspec.core import failtext, formatting, lifecycle, redgreen, reports, runners, testview, trust, verifier
 from seamspec.core.config import load_config, parse_config
 from seamspec.core.models import InvStatus
@@ -24,6 +24,7 @@ from seamspec.core.store import Store
 from seamspec.installers import ci, lint_exclusions, scaffold
 
 from .conftest import git
+from .test_venvcopy import SHOW, TRIPLE, break_staged, make_project
 from .verify_helpers import write_locked
 
 ONE, TWO = "inv_00000001", "inv_00000002"
@@ -77,6 +78,12 @@ def test_a_name_with_a_slash_is_not_a_subtest_of_another() -> None:
     a, b = ([test("run", n), test(result, n)] for n, result in (("TestX/a", "pass"), ("TestX/a/b", "skip")))
     events = [test("run", "TestX"), *a, *b, test("pass", "TestX"), test("pass")]
     assert reports.go_test_json(stream(*events), [ONE])[0] == (set(), set())
+    waits = [a[0], test("pause", "TestX/a"), *b, test("cont", "TestX/a"), a[1]]  # in parallel (Copilot on #145)
+    events = [test("run", "TestX"), *waits, test("pass", "TestX"), test("pass")]
+    assert reports.go_test_json(stream(*events), [ONE])[0] == (set(), set())
+    holds = [a[0], test("pause", "TestX/a"), test("cont", "TestX/a"), *b, a[1]]  # now it really is one of its own
+    events = [test("run", "TestX"), *holds, test("pass", "TestX"), test("pass")]
+    assert reports.go_test_json(stream(*events), [ONE])[0] == (set(), {ONE})
 
 
 @pytest.mark.parametrize(
@@ -235,6 +242,30 @@ def test_the_tests_a_go_file_has() -> None:
 
 
 @pytest.mark.parametrize(
+    ("body", "line"),
+    [
+        ("\n\tfmt.Println(2)\n\t/* Output: 2 */\n", 3),
+        ("\n\tfmt.Println(2)\n\t/*\n\t\tOutput: 2\n\t*/\n", 4),
+        ("\n\tfmt.Println(2)\n\t//\n\t// Output: 2\n", 4),
+        (" fmt.Println(2) /* Output: 2 */ ", 1),
+        ("\n\tif true { // why\n\t\tfmt.Println(2)\n\t}\n\t// Output: 2\n", 5),
+        ("\n\tfmt.Println(2)\n\t/* Output: 2 */\n\n\t// the end\n", None),
+        ("", None),  # `func Example() {}`: the comment in the next function isn't its own
+    ],
+)
+def test_where_an_example_says_its_output(go_repo: Path, body: str, line: int | None) -> None:
+    """The same answer as Go's own (Copilot on #145): an example without one never runs."""
+    code = f"func Example() {{{body}}}\n\nfunc TestX(t *testing.T) {{\n\t// Output: 1\n}}\n"
+    found = testview._go_outputs(code, testview._GO_TOKEN.sub(testview._js_blank, code))
+    assert found == ({line - 1: "Example"} if line else {})
+    (go_repo / "calc/x_test.go").write_text(
+        go_test(code, *(["fmt"] if "fmt" in code else [])).replace("seamspec", "calc")
+    )
+    ran = subprocess.run(["go", "test", "-v", "./calc"], cwd=go_repo, capture_output=True, text=True).stdout
+    assert ("=== RUN   Example" in ran) is (line is not None), ran
+
+
+@pytest.mark.parametrize(
     "body",
     [
         "func TestX(t *testing.T) {\n\tcalc.Add(1, 1)\n\t// Output: 2\n}",
@@ -330,6 +361,10 @@ def test_ci_codeowners_and_pre_commit_know_go(tmp_path: Path) -> None:
     assert "actions/setup-go@v5" in workflow and "go-version-file: go.mod" in workflow
     places = [line.split()[0] for line in ci.owner_lines(cfg)]
     assert places == ["/.seamspec/", "/internal/seamspec/", "/tests/seamspec_inv_*.rs"]  # not all of /tests/ (R21-F07)
+    before = {"/.seamspec/": "@core", "/tests/": "@tests"}  # as older versions wrote it (Copilot on #145)
+    assert ci.owner_lines(cfg, before)[1:] == ["/internal/seamspec/ @core", "/tests/seamspec_inv_*.rs @tests"]
+    own = before | {"/tests/seamspec_inv_*.rs": "@rules"}
+    assert ci.owner_lines(cfg, own)[2] == "/tests/seamspec_inv_*.rs @rules"
     (tmp_path / ".pre-commit-config.yaml").write_text("repos: []\n")
     (tmp_path / ".prettierrc").write_text("{}\n")
     planned = {e.tool: e for e in lint_exclusions.plan(tmp_path, cfg.runners).items}
@@ -340,16 +375,17 @@ def test_ci_codeowners_and_pre_commit_know_go(tmp_path: Path) -> None:
 def test_go_settings_are_dropped_and_its_folders_kept(tmp_path: Path) -> None:
     cfg = parse_config(f'schema_version = "1"\nmode = "enforced"\n{runners.preset_toml("go")}', "test")
     env = {"PATH": "/bin", "GOMODCACHE": "/m", "GOCACHE": "/c", "GOFLAGS": "-run=None", "GOPROXY": "https://u:p@x"}
-    assert set(verifier.build_env(cfg, env)) == {"PATH", "GOMODCACHE", "GOCACHE"}
+    env |= {"GOENV": "/e", "XDG_CONFIG_HOME": "/x", "APPDATA": "/a"}  # where `go env -w` saves (Copilot on #145)
+    assert set(verifier.build_env(cfg, env)) == set(env) - {"GOFLAGS", "GOPROXY"}
 
 
 def test_flags_saved_with_go_env_cannot_skip_a_check(go_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`go env -w` keeps them in a file, where dropping variables doesn't reach (Gemini, R23-F05)."""
     go = lambda *args: subprocess.run(["go", *args], check=True, capture_output=True, text=True).stdout  # noqa: E731
-    monkeypatch.setenv("GOCACHE", go("env", "GOCACHE").strip())
-    monkeypatch.setenv("HOME", str(go_repo.parent))
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    saved = go_repo.parent / "go-env"  # never the developer's own file (Copilot on #145)
+    monkeypatch.setenv("GOENV", str(saved))
     go("env", "-w", "GOFLAGS=-short")
+    assert saved.read_text().strip() == "GOFLAGS=-short"
     slow = (
         "func TestFast(t *testing.T) {}\n\nfunc TestSlow(t *testing.T) {\n\tif testing.Short() {\n\t\tt.Skip()\n\t}\n"
     )
@@ -542,6 +578,11 @@ def test_another_file_beside_a_rules_test_is_refused(go_repo: Path) -> None:
     assert not report.passed and "holds more than the rule's test (extra_test.go)" in report.integrity_failures[0]
     extra.rename(extra.with_name(".DS_Store"))  # a name Go skips
     assert verifier.check_integrity(go_repo, rule) is None
+    harness = go_repo / rule.verification.harness_path
+    locked = harness.read_text()
+    harness.write_text(locked + "\n//go:embed .DS_Store\nvar limit string\n")  # Go embeds it by name (Copilot on #145)
+    assert "(.DS_Store)" in (verifier.check_integrity(go_repo, rule) or "")
+    harness.write_text(locked)
     inputs = extra.parent / "testdata/fuzz/FuzzAdd"  # Go runs a fuzz test with these; nobody reviewed them (R23-F07)
     inputs.mkdir(parents=True)
     assert "holds more than the rule's test (testdata)" in (verifier.check_integrity(go_repo, rule) or "")
@@ -551,6 +592,18 @@ def propose(root: Path, code: str) -> str:
     return lifecycle.propose_invariant(
         Store(root), load_config(root), title="Add adds", assertion="Adding 1 and 1 gives 2.",
         scope_paths=["calc/**"], runner="go", harness_code=code, origin_text="keep this")["id"]  # fmt: skip
+
+
+def test_a_proposed_test_with_a_file_beside_it_did_not_pass(go_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing ran, and `verify --proposed` said that 0 rules passed (Copilot on #145)."""
+    monkeypatch.chdir(go_repo)
+    inv_id = propose(go_repo, PASS)
+    beside = go_repo / f"internal/seamspec/{inv_id}/extra_test.go"
+    beside.parent.mkdir(parents=True)
+    beside.write_text(go_test("func TestOther(t *testing.T) {}\n"))
+    done = cli.invoke(app, ["verify", "--proposed", inv_id])
+    assert done.exit_code == 1 and "holds more than the rule's test (extra_test.go)" in done.output, done.output
+    assert not json.loads(cli.invoke(app, ["verify", "--proposed", inv_id, "--json"]).output)["passed"]
 
 
 def test_from_proposal_to_a_refused_commit(go_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -613,6 +666,28 @@ def test_red_green_answers_in_a_repository_with_editable_python(go_repo: Path) -
     assert answer.verdict == "yes" and "got 2" in answer.detail
 
 
+def test_python_started_by_a_go_test_imports_the_copys_code(go_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With an activated virtualenv it imported the files on disk, not the staged ones (Copilot on #145)."""
+    make_project(go_repo, "path")
+    monkeypatch.setenv("VIRTUAL_ENV", str(go_repo / ".venv"))
+    monkeypatch.setenv("PATH", f"{go_repo / '.venv/bin'}{os.pathsep}{os.environ['PATH']}")
+    body = (
+        f'func TestTriple(t *testing.T) {{\n\tout, err := exec.Command("python", "-c", "{SHOW}").CombinedOutput()\n'
+        '\tif string(out) != "6\\n" {\n\t\tt.Fatalf("%s %v", out, err)\n\t}\n}\n'
+    )
+    code = f'package seamspec\n\nimport (\n\t"os/exec"\n\t"testing"\n)\n\n{body}'
+    store, cfg = Store(go_repo), load_config(go_repo)
+    assert redgreen.check(store, cfg, store.get(propose(go_repo, code))).verdict == "yes"  # not in the last commit
+    rule = write_locked(go_repo, cfg, ONE, code, "go")
+    break_staged(go_repo)
+    assert _verify_staged(go_repo, cfg, [rule]).failing_ids == [ONE]
+    module = go_repo / "lib/widgets/new.py"
+    git(go_repo, "add", str(module))
+    module.write_text(TRIPLE.replace("3", "5"))  # now broken on disk only
+    report = _verify_staged(go_repo, cfg, [rule])
+    assert report.passed, report.to_dict()
+
+
 def test_an_unformatted_test_is_refused_before_review(
     go_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -630,8 +705,30 @@ def test_an_unformatted_test_is_refused_before_review(
     for code, warned in ((None, True), (PASS, False)):
         if code:
             (go_repo / Store(go_repo).get(inv_id).verification.harness_path).write_text(code)
-        review.show_invariant(Store(go_repo), Store(go_repo).get(inv_id))
+        store = Store(go_repo)
+        review.show_invariant(store, store.get(inv_id))
         assert ("! not formatted with gofmt" in capsys.readouterr().out) is warned
-    assert formatting.unformatted("seamspec_test.go", PASS.encode()) is None
-    assert formatting.unformatted("seamspec_test.go", b"package (") is None  # running it says so
-    assert formatting.unformatted("test_x.py", b"x=1") is None
+        in_chat = "\n".join(chat_review._checks_text(store, store.get(inv_id)))  # both were missing it (Copilot, #145)
+        assert ("Warning: not formatted with gofmt" in in_chat) is warned
+        in_brief = brief.material(store)["items"][0]["test"]["warnings"]
+        assert any("not formatted with gofmt" in w for w in in_brief) is warned
+    assert formatting.unformatted("seamspec_test.go", PASS.encode(), go_repo) is None
+    assert formatting.unformatted("seamspec_test.go", b"package (", go_repo) is None  # running it says so
+    assert formatting.unformatted("test_x.py", b"x=1", go_repo) is None
+
+
+def test_a_gofmt_from_the_repository_is_never_started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A card is shown before the clone is trusted (Copilot on #145)."""
+    repo, tools = tmp_path / "repo", tmp_path / "tools"
+    (repo / ".git").mkdir(parents=True), (repo / "app").mkdir(), tools.mkdir()
+    name = "gofmt.exe" if os.name == "nt" else "gofmt"
+    for folder in (repo, tools):
+        (folder / name).write_text("#!/bin/sh\n")
+        (folder / name).chmod(0o755)
+    monkeypatch.chdir(repo)
+    for path, want in (([".", "", repo], None), ([".", repo, tools], str(tools / name))):
+        monkeypatch.setenv("PATH", os.pathsep.join(map(str, path)))
+        assert formatting._gofmt(repo / "app") == want
+    (tmp_path / "link").symlink_to(repo)
+    monkeypatch.setenv("PATH", str(tmp_path / "link"))
+    assert formatting._gofmt(repo / "app") is None

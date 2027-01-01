@@ -151,8 +151,9 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
         )
         try:
             shim = shim_runner(cfg, inv.verification.runner, wt_root, shims, top_dir, wt)
+            path, complete = python_on_path(cfg, inv.verification.runner, wt_root, shims, top_dir, wt)
             before = verifier.run(
-                wt_root, cfg, [staged_head], fingerprints=prints, first_on_path=shim.first_on_path if shim else ()
+                wt_root, cfg, [staged_head], fingerprints=prints, first_on_path=shim.first_on_path if shim else path
             )
         except OSError as exc:
             return RedGreen("n/a", f"couldn't run the test against HEAD: {exc}")
@@ -162,8 +163,8 @@ def check(store: Store, cfg: Config, inv: Invariant, harness_sha256: str | None 
             return RedGreen("n/a", "the test runner couldn't be started for the last commit's code")
         if shim:
             proved = shim.covered and (shims / applied_marker(shim.script)).exists()
-        else:  # Go or Node: no Python that could import today's code (Gemini, R23-F02)
-            proved = starts_without_python(cfg, inv.verification.runner, wt_root, top_dir, root)
+        else:  # Go or Node: not a Python that could import today's code (Gemini, R23-F02)
+            proved = complete and starts_without_python(cfg, inv.verification.runner, wt_root, top_dir, root)
         if editable_install(root, top_dir, os.environ) and not proved:
             return RedGreen("n/a", "this project is installed in editable mode, and the test couldn't be pointed at "
                             "the last commit's code")  # fmt: skip
@@ -275,21 +276,27 @@ def shim_runner(cfg: Config, name: str, wt_root: Path, shims: Path, top: Path, w
     source = stand_in / "bin" / Path(os.path.realpath(script)).name  # a link may have another name
     if not write_shim(source, shims, top, wt, real, stand_in, script.name):
         return None
-    env = verifier.runner_env(wt_root, cfg, cfg.runners[name], wt_root / verifier.REPORTS_REL / f"{name}.xml")
-    path, complete = venvcopy.on_path(env.get("PATH", ""), wt_root, shims, top, wt)
+    path, complete = python_on_path(cfg, name, wt_root, shims, top, wt)
     runs_tests = RUNS_TESTS.search(source.read_text(encoding="utf-8")) is not None
     covered = runs_tests and complete and not venvcopy.linked_without_stand_in(wt_root)
     return Shim(script.name, (str(shims), *path), covered)
 
 
+def python_on_path(cfg: Config, name: str, wt_root: Path, shims: Path, top: Path, wt: Path) -> tuple[list[str], bool]:
+    """What goes first on runner `name`'s PATH so that a Python its tests start, whatever language they are in,
+    imports the copy's code too; and False when a virtualenv there has no stand-in (Copilot, #145)."""
+    env = verifier.runner_env(wt_root, cfg, cfg.runners[name], wt_root / verifier.REPORTS_REL / f"{name}.xml")
+    return venvcopy.on_path(env.get("PATH", ""), wt_root, shims, top, wt)
+
+
 def starts_without_python(cfg: Config, name: str, wt_root: Path, top: Path, root: Path | None = None) -> bool:
-    """True only when runner `name` is known not to start Python: its start script runs Node (npx,
-    vitest, jest) or it is the go command (the program or a version manager's shell script, never the
-    runner's name in config.toml), so an editable Python install can't hand it the working tree's code.
-    Anything else, another binary, `python -m`, `uv run`, may import the project's Python code. A start
-    script inside the repository `top` itself (not the `node_modules` or virtualenv of `top` or of the SeamSpec project
-    `root` inside it) gets no exemption: started by that path, it would run the working tree's copy
-    and import beside it (#101)."""
+    """True only when runner `name` itself is known not to be Python (`python_on_path` is for one that its tests
+    start): its start script runs Node (npx, vitest, jest) or it is the go command (the program or a version
+    manager's shell script, never the runner's name in config.toml), so an editable Python install can't hand it
+    the working tree's code. Anything else, another binary, `python -m`, `uv run`, may import the project's Python
+    code. A start script inside the repository `top` itself (not the `node_modules` or virtualenv of `top` or of
+    the SeamSpec project `root` inside it) gets no exemption: started by that path, it would run the working
+    tree's copy and import beside it (#101)."""
     script = _start_script(cfg, name, wt_root)
     if script is None:
         return False

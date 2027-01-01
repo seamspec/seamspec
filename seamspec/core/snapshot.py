@@ -36,7 +36,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from . import venvcopy
 from .config import Config
 from .models import Invariant
-from .redgreen import LINKED, applied_marker, editable_install, shim_runner, starts_without_python
+from .redgreen import LINKED, applied_marker, editable_install, python_on_path, shim_runner, starts_without_python
 
 LEDGER = ".seamspec"
 LOCAL = ".local"
@@ -55,7 +55,7 @@ class Snapshot:
     must_redirect: bool  # an editable install: a runner's run only counts if its redirect ran
     first_on_path: list[str] = field(default_factory=list)
     evidence: dict[str, str] = field(default_factory=dict)  # runner -> the file its redirect writes
-    no_python: set[str] = field(default_factory=set)  # runners known not to start Python
+    no_python: set[str] = field(default_factory=set)  # runners that aren't Python; one their tests start has a stand-in
 
     def unredirected(self, runners: Collection[str]) -> list[str]:
         """Of `runners`, the ones that may import Python code and have no redirect."""
@@ -221,7 +221,10 @@ def _prepare(root: Path, cfg: Config, top: Path, prefix: str, tmp: Path, harness
             if shim.covered:
                 evidence[name] = applied_marker(shim.script)
         elif starts_without_python(cfg, name, snap_root, top, root):
-            no_python.add(name)
+            path, complete = python_on_path(cfg, name, snap_root, shims, top, copy)
+            first_on_path += [p for p in path if p not in first_on_path]
+            if complete:
+                no_python.add(name)
     must_redirect = editable_install(root, top, os.environ)
     redirected = bool(first_on_path)
     return Snapshot(snap_root, shims, redirected, must_redirect, first_on_path, evidence, no_python)

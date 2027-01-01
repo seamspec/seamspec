@@ -15,6 +15,7 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 
 ### Fixed
 - In a project with an editable Python install (`uv sync`, `pip install -e`), *"Fails without your change"* said *COULDN'T TELL* for every vitest rule. Vitest starts no Python, so the check can answer.
+- In such a project, with the virtualenv activated, a vitest rule whose test starts Python itself was checked against the files on disk instead of the staged ones. It now uses the staged files, like a pytest rule.
 
 ## [0.1.5] - 2026-12-31
 

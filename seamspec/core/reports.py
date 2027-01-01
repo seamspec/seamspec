@@ -142,6 +142,7 @@ def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
     text: list[str] = []
     cut_short = False
     running: dict[str, set[str]] = defaultdict(set)  # packages without a result yet: their tests without one
+    paused: dict[str, set[str]] = defaultdict(set)  # of those, the parallel ones that wait: they start nothing
     ended: set[str] = set()
     for ev in _go_events(stdout):
         if isinstance(ev, str):
@@ -159,8 +160,12 @@ def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
             cut_short |= action == "start" and package in running  # the run before this one never ended
             tests = running[package]
             if action == "run":
-                holders[package] |= {t for t in tests if test.startswith(f"{t}/")}
+                holders[package] |= {t for t in tests - paused[package] if test.startswith(f"{t}/")}
                 tests.add(test)
+            elif action == "pause":
+                paused[package].add(test)
+            elif action == "cont":
+                paused[package].discard(test)
             elif action in ("pass", "fail", "skip"):
                 tests.discard(test)
         if action == "fail":

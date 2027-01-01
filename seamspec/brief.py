@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from . import review
-from .core import adr, lifecycle, testview
+from .core import adr, formatting, lifecycle, testview
 from .core.models import DeadEnd, Invariant
 from .core.scope import matches
 from .core.store import Store
@@ -43,7 +43,7 @@ def _test(store: Store, inv: Invariant) -> dict[str, Any]:
         "lines": len(view.lines),
         "checks": [{"line": c.line, "text": c.text} for c in view.checks],
         "checks_found_by": "parsing the test" if view.parsed else "a plain text scan",
-        "warnings": view.warnings,
+        "warnings": [*view.warnings, *formatting.warnings(inv, harness.read_bytes(), store.root)],
     }
 
 

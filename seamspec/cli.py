@@ -1182,9 +1182,12 @@ def verify(
                     one = verifier.run(root, cfg, [placed])
                 report.results += one.results
                 report.config_failures = one.config_failures
-                if diff := formatting.unformatted(inv.verification.harness_path, _harness_bytes(root, inv)):
+                report.integrity_failures += one.integrity_failures  # a file beside a Go test (Copilot, #145)
+                if diff := formatting.unformatted(inv.verification.harness_path, _harness_bytes(root, inv), root):
                     unformatted[inv.id] = diff
-            report.passed = not report.config_failures and all(r.passed for r in report.results)
+            report.passed = not (report.config_failures or report.integrity_failures) and all(
+                r.passed for r in report.results
+            )
         else:
             locked = [i for i in store.load_all("inv") if isinstance(i, Invariant) and i.status == InvStatus.LOCKED]
             total = len(locked)

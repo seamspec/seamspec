@@ -33,12 +33,14 @@ LAST_VERIFY_REL = Path(".seamspec") / ".local" / "last_verify.json"
 REPORTS_REL = Path(".seamspec") / ".local" / "reports"
 
 # Everything else (AWS_*, GITHUB_TOKEN, *_API_KEY, PYTEST_ADDOPTS, GOFLAGS, ...) is dropped (§12.4.7).
-# The last group says where Go keeps modules and its build cache: in a container or on Windows, not under HOME.
+# The last two groups say where Go keeps modules, its build cache and what `go env -w` saved: in a container or
+# on Windows, not under HOME.
 BASE_ENV_KEYS = frozenset(
     {
         *("PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "SHELL", "SYSTEMROOT"),
         *("VIRTUAL_ENV", "PYTHONPATH", "NODE_PATH"),
         *("GOPATH", "GOMODCACHE", "GOCACHE", "XDG_CACHE_HOME", "LOCALAPPDATA"),
+        *("GOENV", "XDG_CONFIG_HOME", "APPDATA"),
     }
 )
 # The project's own tool folders go ahead of PATH, so `pytest` / `npx` resolve to the project's
@@ -116,11 +118,15 @@ def _truncate(text: str, limit: int) -> str:
 def _beside(root: Path, inv: Invariant) -> str | None:
     """Anything next to a test that has a folder of its own (Go: one package per rule). Go compiles every file
     there into the test, so one more could decide what runs, and it reads a fuzz test's inputs from a `testdata`
-    folder there, which no hash covers (Gemini, R23-F07). Names Go skips (`.` and `_`) don't count."""
+    folder there, which no hash covers (Gemini, R23-F07). Names Go skips (`.` and `_`, like `.DS_Store`) don't
+    count, unless the test embeds files: `//go:embed` can name one of those too (Copilot, #145)."""
     harness = root / inv.verification.harness_path
     if inv.id not in harness.parent.name or not harness.parent.is_dir():
         return None
-    others = sorted(f.name for f in harness.parent.iterdir() if f != harness and not f.name.startswith((".", "_")))
+    embeds = harness.is_file() and b"//go:embed" in harness.read_bytes()
+    others = sorted(
+        f.name for f in harness.parent.iterdir() if f != harness and (embeds or not f.name.startswith((".", "_")))
+    )
     if not others:
         return None
     folder = PurePosixPath(inv.verification.harness_path).parent

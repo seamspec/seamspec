@@ -36,7 +36,7 @@ from typing import Any
 from mcp_types import ElicitRequest, ElicitRequestFormParams, ElicitResult, InputRequiredResult
 
 from . import review
-from .core import hookguard, journal, lifecycle, redgreen, requests, testview, trust, verifier
+from .core import formatting, hookguard, journal, lifecycle, redgreen, requests, testview, trust, verifier
 from .core.config import Config
 from .core.models import DeadEnd, Invariant, InvStatus
 from .core.store import Store
@@ -150,7 +150,8 @@ def _checks_text(store: Store, inv: Invariant) -> list[str]:
         return []
     view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.harness_path)
     how = "read from the test file by SeamSpec" if view.parsed else "lines that look like checks"
-    lines = [f"Test: {view.facts()}", *(f"Warning: {w}" for w in view.warnings)]
+    warnings = [*view.warnings, *formatting.warnings(inv, harness.read_bytes(), store.root)]
+    lines = [f"Test: {view.facts()}", *(f"Warning: {w}" for w in warnings)]
     if view.checks:
         lines += [f"What this test checks ({how}):", *(_quote(f"line {c.line}: {c.text}") for c in view.checks)]
     return lines

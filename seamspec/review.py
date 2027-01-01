@@ -123,10 +123,7 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None, fu
     view = testview.analyze(code, inv.verification.harness_path)
     typer.echo(f"  Test:   {view.facts()} (runner: {inv.verification.runner})")
     typer.echo(f"          For entire test script refer to: {inv.verification.harness_path}")
-    if inv.status == InvStatus.PROPOSED and formatting.unformatted(inv.verification.harness_path, data):
-        view.warnings.append("not formatted with gofmt: once locked, formatting it counts as tampering. Ask the agent "
-                             "to format it before you approve it")  # fmt: skip
-    for warning in view.warnings:
+    for warning in [*view.warnings, *formatting.warnings(inv, data, store.root)]:
         typer.echo(_style(f"  ! {warning}", bold=True))
 
     if view.checks:

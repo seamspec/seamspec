@@ -465,10 +465,10 @@ _GO_TOKEN = re.compile(
 )
 _GO_T = re.compile(r"\b(\w+)\s+(?:\*testing\.[TBF]|testing\.TB)\b")
 _GO_TEST = re.compile(r"^func\s+((?:Test|Fuzz)\w*)\s*\(\s*(?:\w+\s+)?\*\s*(?:\w+\.)?[TF]\s*,?\s*\)", re.MULTILINE)
-_GO_EXAMPLE_FUNC = re.compile(r"func\s+(Example\w*)\s*\(\s*\)")
+_GO_EXAMPLE_FUNC = re.compile(r"^func\s+(Example\w*)\s*\(\s*\)\s*\{", re.MULTILINE)
 _GO_ASSERT = re.compile(r"(?<![\w.])(?:assert|require)\.[A-Z]\w*\(|(?<![\w.])Expect\(")
 # An example fails when what it prints differs from this comment.
-_GO_EXAMPLE = re.compile(r"^\s*//\s*(?:Unordered )?output:", re.IGNORECASE)
+_GO_EXAMPLE = re.compile(r"\s*((?:Unordered )?output:)", re.IGNORECASE)
 # These, and everything under `net/` except what only reads addresses and messages.
 GO_OUTSIDE = {"net", "crypto/tls", "log/syslog", "os/exec", "syscall", "plugin", "C"}
 GO_NET_DATA = {"net/url", "net/netip", "net/mail"}
@@ -488,7 +488,7 @@ def _go(code: str, view: TestView) -> None:
     bare = blank.splitlines()
     names = "|".join(sorted({re.escape(n) for n in _GO_T.findall(blank)} | {"t"}))
     fails = re.compile(rf"(?<![\w.])(?:{names})\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\(")
-    outputs = _go_outputs(code, bare)
+    outputs = _go_outputs(code, blank)
     for at, line in enumerate(bare):
         if fails.search(line):
             start, condition = _go_condition(view.lines, bare, at)
@@ -517,28 +517,43 @@ def _go_named(name: str, kind: str) -> bool:
     return not name.removeprefix(kind)[:1].islower()
 
 
-def _go_outputs(code: str, bare: list[str]) -> dict[int, str]:
+def _go_outputs(code: str, blank: str) -> dict[int, str]:
     """The line of each example's `// Output:`, with the example's name. Go compares it only when it starts the
     last comment of an `Example` function; anywhere else it is an ordinary comment (Gemini, R23-F03), and in a
-    string it is none (R23-F09). A comment after code on its line is one of its own."""
-    lines = _GO_TOKEN.sub(lambda m: _js_blank(m) if m["quoted"] else m.group(), code).splitlines()
+    string it is none (R23-F09). `/* Output: 2 */` counts as well (Copilot, #145)."""
+    plain = _GO_TOKEN.sub(lambda m: _js_blank(m) if m["comment"] else m.group(), code)
+    comments = [m.span() for m in _GO_TOKEN.finditer(code) if m["comment"]]
     found = {}
-    for at, line in enumerate(bare):
-        if (m := _GO_EXAMPLE_FUNC.match(line)) and _go_named(m[1], "Example"):
-            end = next((i for i in range(at + 1, len(bare)) if bare[i].startswith("}")), len(bare))
-            own = {i for i in range(at + 1, end) if lines[i].lstrip().startswith("//")}
-            starts = [i for i in range(at + 1, end) if lines[i] != bare[i] and not (i in own and i - 1 in own)]
-            if starts and _GO_EXAMPLE.match(lines[starts[-1]]):
-                found[starts[-1]] = m[1]
+    for m in _GO_EXAMPLE_FUNC.finditer(blank):
+        depth, end = 1, m.end()
+        while depth and end < len(blank):
+            depth += {"{": 1, "}": -1}.get(blank[end], 0)
+            end += 1
+        last = [c for c in comments if m.end() <= c[0] and c[1] < end]
+        if not last or not _go_named(m[1], "Example"):
+            continue
+        at = len(last) - 1
+        while at and _go_one_comment(plain, last[at - 1], last[at]):
+            at -= 1
+        start = last[at][0]
+        text = re.sub(r"^\s*//|/\*", lambda x: " " * len(x[0]), code[start : last[-1][1]], flags=re.MULTILINE)
+        if output := _GO_EXAMPLE.match(text):
+            found[code.count("\n", 0, start + output.start(1))] = m[1]
     return found
+
+
+def _go_one_comment(plain: str, first: tuple[int, int], second: tuple[int, int]) -> bool:
+    """Do two neighbours read as one comment? On the same line, or on the next, unless code stands before the
+    first. `plain`: the code with its comments blanked."""
+    between = plain[first[1] : second[0]]
+    after_code = plain[plain.rfind("\n", 0, first[0]) + 1 : first[0]].strip()
+    return not between.strip() and between.count("\n") <= (0 if after_code else 1)
 
 
 def go_tests(code: str) -> set[str]:
     """The tests, fuzz tests and checked examples of a Go file: what `go test` runs when nothing leaves one out."""
     blank = _GO_TOKEN.sub(_js_blank, code)
-    return {n for n in _GO_TEST.findall(blank) if _go_named(n, n[:4])} | set(
-        _go_outputs(code, blank.splitlines()).values()
-    )
+    return {n for n in _GO_TEST.findall(blank) if _go_named(n, n[:4])} | set(_go_outputs(code, blank).values())
 
 
 def _go_imports(plain: str, blank: str) -> list[tuple[str, str]]:

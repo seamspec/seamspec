@@ -100,11 +100,14 @@ def _owned(runner: RunnerCfg) -> str:
 
 def owner_lines(cfg: Config, owners: dict[str, str] | None = None) -> list[str]:
     """`/.seamspec/` plus each runner's rule tests (§12A.5). `owners`: the reviewers already
-    written in the block, by folder; a new folder gets the ones on the block's first line."""
-    dirs = ["/.seamspec/", *(_owned(r) for r in cfg.runners.values())]
+    written in the block, by folder; a new folder gets the ones on the block's first line. An entry that older
+    versions wrote for the whole folder passes its reviewers on to the narrower one (Copilot, #145)."""
+    dirs = {"/.seamspec/": "/.seamspec/"}  # entry -> the folder it is in
+    for runner in cfg.runners.values():
+        dirs.setdefault(_owned(runner), f"/{runner.harness_dir.strip('/')}/")
     owners = owners or {}
     fallback = next(iter(owners.values()), PLACEHOLDER_OWNER)
-    return [f"{d} {owners.get(d, fallback)}" for d in dict.fromkeys(dirs)]
+    return [f"{d} {owners.get(d) or owners.get(folder) or fallback}" for d, folder in dirs.items()]
 
 
 # Any `# seamspec:begin` line opens the block: a find-and-replace of the placeholder changes its words too.

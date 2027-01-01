@@ -21,7 +21,7 @@ Go is the first runner after pytest and vitest. The plan went through a peer rev
 
 1. `go test` runs with `-count=1`. Go repeats an earlier pass when nothing it knows of changed, and it can't see a file that a test reads through another program.
 2. Only tests without subtests count. Go reports a test whose subtests were all skipped as passed. Of a fuzz test, only its inputs count: without one, Go never calls the check and says it passed (R23-F01). Every test in the rule's file must also have started: code under test runs in the same program and can set `-test.run` itself, and Go doesn't report what that leaves out (R23-F08).
-3. A rule's test must be alone in its folder. Go compiles every file there into one package, and an extra file can choose which tests run (`flag.Set("test.run", …)` in an `init`): the rule's own test then never runs, and Go says `ok`. Folders are refused too: Go reads a fuzz test's inputs from `testdata/fuzz`, which no hash covers and no card shows (R23-F07).
+3. A rule's test must be alone in its folder. Go compiles every file there into one package, and an extra file can choose which tests run (`flag.Set("test.run", …)` in an `init`): the rule's own test then never runs, and Go says `ok`. Folders are refused too: Go reads a fuzz test's inputs from `testdata/fuzz`, which no hash covers and no card shows (R23-F07). Hidden files like `.DS_Store` are allowed, unless the test has a `//go:embed`, which can name them.
 4. An event cut off in the middle of its line means the run was cut short. Every other line that isn't an event is the go command's own text.
 
 **What a person reads**
@@ -34,7 +34,7 @@ Go is the first runner after pytest and vitest. The plan went through a peer rev
 **Groundwork for the next languages**
 
 9. A rule test's language is its file's ending, never the runner's name. No new setting is needed, so existing clones stay trusted after an upgrade.
-10. A runner is known not to start Python only by the program that really runs (`go` outside the repository), not by its name or language (R21-F04). Red-green uses the same rule as the commit check, so it can answer for Go and vitest rules in a project with an editable Python install (R23-F02).
+10. A runner is known not to start Python only by the program that really runs (`go` outside the repository), not by its name or language (R21-F04). A version manager's shell script called `go` counts as Go: it can't be checked further, and refusing it would stop the commit check for everyone who uses asdf or goenv. A Python that a Go or JavaScript *test* starts is a different matter: it gets the same virtualenv stand-in as pytest's (Copilot on #145). Red-green uses the same rule as the commit check, so it can answer for Go and vitest rules in a project with an editable Python install (R23-F02).
 11. The folders where Go keeps modules and its build cache are passed on to test runs, since they aren't always under `HOME`. `GOFLAGS` isn't: it can change what is tested. It can also be saved with `go env -w`, in a file that dropping variables doesn't reach, so the preset sets `GOFLAGS=-count=1` (R23-F05). An empty value doesn't work: Go then reads the saved one.
 12. CODEOWNERS and pre-commit's `exclude:` cover rule tests of every language, and name only the rule tests when the folder is the project's own (R21-F07).
 13. `init` on an existing setup prints the table to add for a language the config has no runner for. It doesn't edit `config.toml`: its commands are what a person trusted.
