@@ -137,7 +137,8 @@ def go_test_json(stdout: str, ids: list[str]) -> tuple[Attribution | None, str]:
         action = ev.get("Action")
         package, test = str(ev.get("Package", "")), ev.get("Test")
         if owners and not test and action in ("pass", "fail", "skip"):
-            cut_short |= action != "fail" and bool(running.pop(package, None))
+            unfinished = running.pop(package, None)
+            cut_short |= action != "fail" and bool(unfinished)
             ended[package] = action
         elif owners:
             cut_short |= action == "start" and package in running  # the run before this one never ended

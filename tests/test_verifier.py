@@ -583,6 +583,8 @@ def test_a_go_stream_cut_short_attributes_nothing() -> None:
     assert parse(*first, ("pass", None), ("start", None)) is None  # a second run, cut short
     assert parse(("start", None), ("run", "TestA"), ("start", None), *first, ("pass", None)) is None  # the first was
     assert parse(("start", None), *first, ("pass", None), ("start", None), *first, ("pass", None)) == (set(), set())
+    failed = (("start", None), ("run", "TestA"), ("fail", "TestA"), ("fail", None))
+    assert parse(*failed, ("start", None), *first, ("pass", None)) == ({"inv_00000001"}, set())  # failed, run again
     assert parse(*first, ("run", "TestB"), ("fail", None)) == ({"inv_00000001"}, set())  # a panic: the package fails
 
 
