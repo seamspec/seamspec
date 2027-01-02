@@ -76,7 +76,8 @@ def plain(text: str) -> str:
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "\N{REPLACEMENT CHARACTER}", text)
 
 
-def _flat(text: str) -> str:
+def flat(text: str) -> str:
+    """The same on one line, so it can't look like a line of SeamSpec's own."""
     return plain(" ".join(text.split()))
 
 
@@ -89,7 +90,7 @@ def attention(shown: lifecycle.Shown) -> None:
 
 def cut(text: str, limit: int = TEXT_MAX) -> str:
     """One line, cut with a visible "…" when it's longer than `limit` (dogfooding finding #7)."""
-    text = _flat(text)
+    text = flat(text)
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
@@ -118,16 +119,16 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None, fu
 
     Returns what was shown, for `lifecycle.approve` / `supersede` to check the answer against."""
     divider(f"{position or f'Rule [{inv.status.value}]'} · {inv.id}")
-    typer.echo(f"  Title:  {_flat(inv.title)}")
+    typer.echo(f"  Title:  {flat(inv.title)}")
     if inv.critical:  # ADR-20261013-c1a9
         said = "as proposed by the agent; " if inv.status.value == "PROPOSED" else ""
         typer.echo(f"  Critical: yes, always shown to the agent in full ({said}clear it with"
                    f" `seamspec critical {inv.id} --off`)")  # fmt: skip
-    typer.echo(f"  Rule:   {_flat(inv.assertion)}")
-    typer.echo(f"  Where:  {plain(', '.join(inv.scope.paths))}")
+    typer.echo(f"  Rule:   {flat(inv.assertion)}")
+    typer.echo(f"  Where:  {flat(', '.join(inv.scope.paths))}")
     typer.echo(f"  Why:    {inv.origin.type}: {cut(inv.origin.text)}")
     for old_id, title, note in replaces(store, inv):
-        typer.echo(f"  Replaces: {old_id} · {_flat(title)} ({note})")
+        typer.echo(f"  Replaces: {old_id} · {flat(title)} ({note})")
     card = lifecycle.Shown(inv, None)
     if (decision := lifecycle.linked_decision(store, inv)) is not None:
         card = dataclasses.replace(card, decision_sha256=_show_linked_decision(store, decision, full))
@@ -186,7 +187,7 @@ def _show_linked_decision(store: Store, path: Path, full: bool) -> str:
     except (OSError, UnicodeError, adr.AdrError) as exc:
         typer.echo(_style(f"  ! the decision accepted with this rule can't be read: {exc}", bold=True))
         return lifecycle.UNREADABLE
-    typer.echo(f"  Decision: {record.id} · {_flat(record.title)} (accepted with this rule)")
+    typer.echo(f"  Decision: {record.id} · {flat(record.title)} (accepted with this rule)")
     typer.echo(f"          For the entire decision refer to: {_rel(store, path)}")
     if full:
         _show_decision_text(record)
@@ -198,7 +199,7 @@ def _show_decision_text(record: adr.Adr) -> None:
     if lines and lines[0] == f"# {record.id}: {record.title}":  # SeamSpec's own heading; both are on the card
         lines = lines[1:]
     for line in lines:
-        typer.echo(f"  {plain(line)}" if line else "")
+        typer.echo(f"  │ {plain(line)}".rstrip())  # the bar: the agent wrote it, as in the chat
 
 
 def _gone(item_id: str) -> None:
@@ -421,8 +422,8 @@ def _review_decisions(store: Store, decisions: list[adr.Adr], tally: Tally, full
             _gone(queued.id)
             continue
         divider(f"Proposed decision {n} of {len(decisions)} · {record.id}")
-        typer.echo(f"  Title:  {_flat(record.title)}")
-        typer.echo(f"  Where:  {', '.join(record.scopes) or '(not given)'}")
+        typer.echo(f"  Title:  {flat(record.title)}")
+        typer.echo(f"  Where:  {flat(', '.join(record.scopes)) or '(not given)'}")
         if record.path is not None:
             typer.echo(f"  For the entire decision refer to: {_rel(store, record.path)}")
         if full or record.path is None:
@@ -488,7 +489,7 @@ def _review_dead_ends(store: Store, dead_ends: list[DeadEnd], tally: Tally, seen
     for n, de in enumerate(dead_ends, 1):
         divider(f"Dead end {n} of {len(dead_ends)} · {de.id}")
         typer.echo(f"  Recorded: {de.source}, {de.created_at.date().isoformat()}")
-        typer.echo(f"  Where:    {', '.join(de.scope.paths)}")
+        typer.echo(f"  Where:    {flat(', '.join(de.scope.paths))}")
         typer.echo(f"  Tried:    {plain(de.approach)}")
         typer.echo(f"  Failed:   {plain(de.failure_symptom)}")  # in full: the reason is what the reviewer judges
         if _choice("[k]eep  [w]rong, retire it  [q]uit", "kwq", "k") == "w":
@@ -518,7 +519,7 @@ def _review_requests(
         shown = show_invariant(store, inv, f"{where}: the rule that would stop running", full)
         shown = dataclasses.replace(shown, request=req)
         shown_rep: lifecycle.Shown | None = None
-        typer.echo(f"\n  Requested: {plain(req.reason)} ({req.requested_at})")
+        typer.echo(f"\n  Requested: {flat(req.reason)} ({req.requested_at})")
         if swap:
             assert rep is not None
             shown_rep = show_invariant(store, rep, f"{where}: its replacement", full)
@@ -529,7 +530,7 @@ def _review_requests(
             typer.echo(f"  One decision: approving locks {rep.id} and then retires {inv.id}.")
             keys, prompt = "adsq", "[a]pprove the replacement and retire the old rule  [d]ecline  [s]kip  [q]uit"
         elif rep is not None and rep.status == InvStatus.LOCKED:
-            typer.echo(f"  Replacement: {rep.id} · {_flat(rep.title)} (already locked)")
+            typer.echo(f"  Replacement: {rep.id} · {flat(rep.title)} (already locked)")
             keys, prompt = "adsq", "[a]pprove: retire the old rule  [d]ecline request  [s]kip  [q]uit"
         elif req.replacement_id:
             state = rep.status.value if rep is not None else "missing"
@@ -599,7 +600,7 @@ def _red_green(store: Store, cfg: Config, shown: lifecycle.Shown) -> None:
     except (lifecycle.LifecycleError, RecordError, OSError) as exc:
         typer.echo(f"  no result: {exc}")
         return
-    typer.echo(_style("  " + result.line(), bold=True))
+    typer.echo(_style("  " + flat(result.line()), bold=True))
     if result.hint():
         typer.echo(f"  {result.hint()}")
 

@@ -26,7 +26,7 @@ from .runners import language
 LONG_TEST_LINES = 200  # of 121 real rule tests, 18 are longer (76 are over 80): ADR-20270101-7c32
 CHECK_TEXT_MAX = 110
 
-# How much attention a test needs from the person who approves it (ADR-20270101-9c4e): the worst of its reasons.
+# How much attention a test needs from the person who approves it (ADR-20270101-7c32): the worst of its reasons.
 RED, YELLOW, GREEN = "RED", "YELLOW", "GREEN"
 HEADLINES = {
     RED: "read the test file before you approve it",
@@ -66,6 +66,7 @@ _PY_RUNS = {
     "asyncio": (
         "create_subprocess",
         "subprocess",
+        "streams",
         "open_connection",
         "open_unix_connection",
         "start_server",
@@ -122,6 +123,7 @@ _PY_DIRECT = {
     "urllib": {"urlopen", "urlretrieve"},
     "urllib3": {"request"},
 }
+_PY_IMPORTERS = ("import_module", "__import__")
 _PY_OS_DIRECT = ("system", "exec", "spawn", "posix_spawn")
 # Not `exec` or `execFile`: like `spawn`, they return a running process.
 _JS_DIRECT = {
@@ -133,6 +135,10 @@ _JS_DIRECT = {
 OUTSIDE_LINES_MAX = 40  # past this, the card says how many more lines use it
 # Built-in globals that reach the network without an import (Node 18+).
 _JS_GLOBALS = {"fetch": re.compile(r"(?<![\w.$])fetch\s*\("), "WebSocket": re.compile(r"\bnew\s+WebSocket\b")}
+# `type F = typeof fetch`, `typeof fetch === 'function'`: naming its type uses nothing. `typeof fetch(…)` calls it.
+_JS_TYPEOF = re.compile(
+    r"(?<![\w.$])typeof\s+(?:(?:globalThis|window|global|self)\s*\.\s*)?(?:fetch|WebSocket)\b(?!\s*\()"
+)
 # The same globals by name, called or not (`const send = fetch`), but not as a key (`{ fetch: mock }`).
 _JS_GLOBAL_NAME = re.compile(
     r"(?<![\w.$])(?:(?:globalThis|window|global|self)\s*\.\s*)?(fetch|WebSocket)(?![\w$])(?!\s*:)"
@@ -293,6 +299,24 @@ def _py_kind(label: str) -> str:
     return PY_OUTSIDE[module]
 
 
+def _py_imported(importer: str, node: ast.AST, up: ast.AST | None) -> str:
+    """What `import_module(…)` or `__import__(…)` loads that reaches outside, or "". `node` is the function's name,
+    and `up` what stands around it."""
+    if not (isinstance(up, ast.Call) and up.func is node):
+        return _DYNAMIC  # `load = importlib.import_module`: called later, with anything
+    given = [*up.args[:1], *(k.value for k in up.keywords if k.arg == "name")]
+    name = given[0].value if given and isinstance(given[0], ast.Constant) else None
+    if not isinstance(name, str) or name.startswith("."):  # a relative one depends on a second argument
+        return _DYNAMIC  # as JavaScript's `import(name)`
+    module, _, rest = name.partition(".")
+    part = rest.partition(".")[0]
+    if importer == "__import__":
+        part = ""  # it returns `requests` for `requests.exceptions` (Copilot, PR #146)
+    if module in _PY_RUNS:
+        return "" if name == "os.path" and part else module
+    return _py_label(module, part) if module in PY_OUTSIDE and part not in _PY_DATA.get(module, ()) else ""
+
+
 def _python_outside(tree: ast.Module, view: TestView) -> None:
     """What of `PY_OUTSIDE` and `_PY_RUNS` the test uses, and the lines that do."""
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -300,6 +324,7 @@ def _python_outside(tree: ast.Module, view: TestView) -> None:
     # local name -> its module, its name there ("" for the module), and its label if the import settles it
     bound: dict[str, tuple[str, str, str]] = {}
     runs = {name: name for name in _PY_RUNS}  # names bound to `os`: `import os as x` too (Copilot, PR #125)
+    importers = {name: name for name in _PY_IMPORTERS}  # `from importlib import import_module as load`
     plain: dict[str, int] = {}  # `import requests`: whether that matters depends on what is used of it
     imports: list[tuple[str, range]] = []  # the module, and the lines of the import
     cant: _CantList | None = None
@@ -308,8 +333,8 @@ def _python_outside(tree: ast.Module, view: TestView) -> None:
             for a in node.names:
                 module, _, rest = a.name.partition(".")
                 part = rest.partition(".")[0]
-                if a.name in _PY_RUNS and a.asname:
-                    runs[a.asname] = a.name
+                if module in _PY_RUNS and a.asname:
+                    runs[a.asname] = module  # `import asyncio.subprocess as asp` too (Copilot, PR #146)
                 if module not in PY_OUTSIDE or (a.asname and part in _PY_DATA.get(module, ())):
                     continue
                 bound[a.asname or module] = (module, "", _py_label(module, part) if a.asname and part else "")
@@ -324,11 +349,9 @@ def _python_outside(tree: ast.Module, view: TestView) -> None:
             module, _, rest = node.module.partition(".")
             part = rest.partition(".")[0]
             for a in node.names:
-                if (
-                    module in _PY_RUNS
-                    and rest in ("", "subprocess")
-                    and (a.name == "*" or a.name.startswith(_PY_RUNS[module]))
-                ):
+                if a.name in _PY_IMPORTERS:
+                    importers[a.asname or a.name] = a.name
+                if module in _PY_RUNS and (a.name == "*" or a.name.startswith(_PY_RUNS[module])):
                     label = f"{module}.{a.name}"  # `from os import *` brings `system` in too (Copilot, PR #125)
                 elif (
                     module in PY_OUTSIDE and not _harmless(a.name) and (part or a.name) not in _PY_DATA.get(module, ())
@@ -342,16 +365,14 @@ def _python_outside(tree: ast.Module, view: TestView) -> None:
                 if a.name == "*":
                     cant = cant or _CantList(node.lineno, f"{node.module}.*")  # can't tell which names it brought in
 
-        elif isinstance(node, ast.Call) and _name(node.func) in ("import_module", "__import__") and node.args:
-            name = node.args[0].value if isinstance(node.args[0], ast.Constant) else None
-            module, _, rest = str(name or "").partition(".")
-            if name is None:
-                seen.append((node.lineno, _DYNAMIC))  # as JavaScript's `import(name)`
-            elif module in PY_OUTSIDE and (part := rest.partition(".")[0]) not in _PY_DATA.get(module, ()):
-                seen.append((node.lineno, _py_label(module, part)))
-            else:
-                continue
-            cant = cant or _CantList(node.lineno, _name(node.func))  # what it returns is used under any name
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            importer = importers.get(node.id)
+        else:
+            importer = node.attr if isinstance(node, ast.Attribute) and node.attr in _PY_IMPORTERS else None
+        if importer and (label := _py_imported(importer, node, parents.get(node))):
+            seen.append((node.lineno, label))  # type: ignore[attr-defined]
+            cant = cant or _CantList(node.lineno, importer)  # type: ignore[attr-defined]  # used under any name
 
     uses: list[_Use] = []
     data: set[str] = set()  # modules of which something harmless is used
@@ -612,6 +633,8 @@ def _javascript(code: str, view: TestView) -> None:
         code = f"{raw}\n{code}"  # (Copilot, PR #129): look in the comments too, and show the whole test
     for pattern in _JS_BINDS:
         code = pattern.sub(lambda m: _js_blank(m) if _js_data_only(m) else m.group(), code)
+    code = _JS_TYPEOF.sub(_js_blank, code)
+    shape = _JS_TOKEN.sub(_js_blank, code)  # without the imports of types (Copilot, PR #146)
     found = []  # where, what it can do, and its name
     for m in _JS_IMPORT.finditer(code):  # `dns/promises` is `dns`; `@scope/x` stays whole
         if kind := _js_kind(module := _js_module(m[1])):
@@ -797,8 +820,10 @@ def analyze(code: str, path: str, notes: Iterable[str] = ()) -> TestView:
         view.reasons.append(Reason(RED, text))
     for kind in (NETWORK, UNSEEN, PROGRAMS):
         if places := [f"{_shown(name)}, line {line}" for name, (k, line) in view.outside.items() if k == kind]:
-            listed = kind == PROGRAMS and cant is None
-            view.reasons.append(Reason(YELLOW if listed else RED, f"{kind} ({'; '.join(places)})"))
+            lines = len(view.outside_lines)
+            cut = f", on {lines} lines: more than are listed here" if lines > OUTSIDE_LINES_MAX else ""
+            listed = kind == PROGRAMS and cant is None and not cut
+            view.reasons.append(Reason(YELLOW if listed else RED, f"{kind} ({'; '.join(places)}){cut}"))
     if cant and not any(kind == UNSEEN for kind, _ in view.outside.values()):
         where = ", ".join(filter(None, [_one_line(cant.what, 40), f"line {cant.line}" if cant.line else ""]))
         text = "SeamSpec can't list everything it might run" + (f" ({where})" if where else "")

@@ -29,7 +29,7 @@ The owner asked for the file to be named instead, and for a color that says how 
 
   | Level | When |
   |---|---|
-  | **RED** · read the test file before you approve it | it can use the network; it loads code SeamSpec can't see (`ctypes`, a dynamic `import()`); it runs other programs in a way whose lines can't all be listed; no checks were found; the file can't be parsed, or is in a language SeamSpec can't read |
+  | **RED** · read the test file before you approve it | it can use the network; it loads code SeamSpec can't see (`ctypes`, a dynamic `import()`); it runs other programs in a way whose lines can't all be listed, or on more than the 40 lines the card shows; no checks were found; the file can't be parsed, or is in a language SeamSpec can't read |
   | **YELLOW** · take a look before you approve | it can run other programs and every line that does is on the card; it is longer than 200 lines; it isn't formatted (Go) |
   | **GREEN** · nothing found | none of these |
 
@@ -37,9 +37,9 @@ The owner asked for the file to be named instead, and for a color that says how 
 - **The level is said again right above the question,** with the file's path when it is RED. It is advice: it never blocks an approval.
 - **GREEN doesn't say "safe".** It says *"nothing found: no network use or other programs (common signs only)"*. A test that deletes files is green, and so is one that checks the wrong thing.
 - **Only what can do something counts.** Parts that hold or read data don't: `urllib.parse`, `http.HTTPStatus`, `requests.exceptions`, `STATUS_CODES` of Node's `http`, type-only imports, and a project's own `from .requests import …`. Reaching the rest of the module through such an import still counts (`import urllib.parse`, then `urllib.request.urlopen(…)`).
-- **The lists are longer:** mail, SSH, cloud, database and AI clients, browsers, program runners, and `asyncio`'s functions that open connections or start programs. `importlib.import_module` and `__import__` count when they load one of the listed modules, or a module that isn't named in the code (as `import()` already did for TypeScript).
+- **The lists are longer:** mail, SSH, cloud, database and AI clients, browsers, program runners, and `asyncio`'s functions that open connections or start programs. `importlib.import_module` and `__import__` count when they load one of the listed modules, or a module that isn't named in the code (as `import()` already did for TypeScript), under any name they are imported as.
 - **A long test is one over 200 lines** (it was 80). Of 121 rule tests in the owner's projects, 76 are over 80 lines and 18 over 200. A level that is nearly always yellow tells nobody anything.
-- **Text the agent wrote can't draw over the card.** Titles and rules are shown on one line, and control characters and text-direction marks are replaced in everything the card takes from the agent. Otherwise a title with a line break could show a level of its own, and an escape code could erase the real one.
+- **Text the agent wrote can't draw over the card.** Titles, rules, the files a rule covers, the reason of a request and the result of the red-green run are each shown on one line, a decision's text stands behind a bar (`│`), and control characters and text-direction marks are replaced in everything the card takes from the agent. Otherwise a title with a line break could show a level of its own, and an escape code could erase the real one.
 - **A locked rule shown to be retired has no level:** nothing of it gets approved.
 - The chat dialog shows the same level and reasons, above the whole test it already shows. The reviewer's brief lists the same reasons.
 

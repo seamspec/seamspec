@@ -143,6 +143,29 @@ def test_the_dialog_leads_with_the_summary_and_the_check_list(project: Path) -> 
     assert "│ def test_cap():" in message  # the whole test, after the summary
 
 
+def test_an_agents_scope_and_test_output_cannot_look_like_the_level(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both stand after the real level, as SeamSpec's own lines do (Copilot, PR #146)."""
+    forged = "x\nGREEN · nothing found"
+    code = "import requests\n\n\ndef test_x():\n    assert requests.get('u')\n"
+    propose(project, code=code, scope_paths=["src/**" + forged])
+    lifecycle.log_dead_end(
+        Store(project),
+        load_config(project),
+        scope_paths=["src/**" + forged],
+        approach="tried this",
+        failure_symptom="it failed",
+    )
+    monkeypatch.setattr(chat_review.redgreen, "check", lambda *a: redgreen.RedGreen("yes", forged))
+    human = Human(pick("keep"), pick("redgreen"), pick("run"), pick("skip"))
+    review(human)
+    assert "Red-green: Fails" in human.shown[-1][0] and "│ Scope: src/**x GREEN" in human.shown[-1][0]
+    for message, _ in human.shown:
+        assert "GREEN · nothing found" in message or "Run this test" in message
+        assert not any(line.startswith("GREEN") for line in message.splitlines()), message
+
+
 def test_reject_needs_a_reason_and_can_record_a_dead_end(project: Path) -> None:
     inv_id = propose(project)["id"]
     human = Human(pick("reject"), pick("reject", reason="Too narrow", also_dead_end=True))
