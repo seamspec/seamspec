@@ -37,14 +37,15 @@ def _test(store: Store, inv: Invariant) -> dict[str, Any]:
     out: dict[str, Any] = {"path": inv.verification.harness_path, "runner": inv.verification.runner}
     if not harness.is_file():
         return {**out, "missing": True}
-    view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.harness_path)
+    notes = formatting.warnings(inv, harness.read_bytes(), store.root)
+    view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.harness_path, notes)
     found_by = "parsing the test" if view.parsed else "a plain text scan"
     return {
         **out,
         "lines": len(view.lines),
         "checks": [{"line": c.line, "text": c.text} for c in view.checks],
         "checks_found_by": found_by if view.scanned else "nothing: SeamSpec can't read this language, so read the file",
-        "warnings": [*view.warnings, *formatting.warnings(inv, harness.read_bytes(), store.root)],
+        "warnings": view.warnings,
     }
 
 

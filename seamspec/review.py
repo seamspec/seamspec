@@ -11,6 +11,7 @@ import dataclasses
 import io
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -62,13 +63,33 @@ def _color() -> bool:
     return sys.stdout.isatty() and "NO_COLOR" not in os.environ
 
 
-def _style(text: str, **how: bool) -> str:
+def _style(text: str, **how: Any) -> str:
     return typer.style(text, **how) if _color() else text
+
+
+COLORS = {testview.RED: "red", testview.YELLOW: "yellow", testview.GREEN: "green"}
+
+
+def plain(text: str) -> str:
+    """Text an agent wrote, without the characters that move the cursor, change colors or reorder a line: they
+    could draw over what SeamSpec says about the test (ADR-20270101-7c32)."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "\N{REPLACEMENT CHARACTER}", text)
+
+
+def _flat(text: str) -> str:
+    return plain(" ".join(text.split()))
+
+
+def attention(shown: lifecycle.Shown) -> None:
+    """The card's level once more, where the person decides."""
+    level, text = shown.attention
+    if level:
+        typer.echo(_style(f"  {text}", fg=COLORS[level], bold=True))
 
 
 def cut(text: str, limit: int = TEXT_MAX) -> str:
     """One line, cut with a visible "…" when it's longer than `limit` (dogfooding finding #7)."""
-    text = " ".join(text.split())
+    text = _flat(text)
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
@@ -90,24 +111,23 @@ def divider(label: str) -> None:
 def show_invariant(store: Store, inv: Invariant, position: str | None = None, full: bool = False) -> lifecycle.Shown:
     """A rule for the reviewer: a card, then what its test checks (SPEC §15.1, ADR-20261011-8013,
     ADR-20261208-5b2e). Everything comes from the record or is read out of the test file; nothing the
-    agent wrote *about* its test is shown. The test itself is named with its path, not printed, unless
-    `full` (`--full`) or `TestView.whole` says the card isn't enough (no checks were recognized, a
-    Python file couldn't be parsed, or it uses network or other-program modules other than by a
-    direct call): then it is shown in full, with the reason (§12.4.3 rule 4). A test that only
-    calls them directly gets those lines on its card instead (ADR-20261208-e4a1).
+    agent wrote *about* its test is shown. The test itself is named with its path and only printed with
+    `full` (`--full`). For a proposed rule the card says how much attention the test needs and why: RED,
+    YELLOW or GREEN (ADR-20270101-7c32). The lines that use the network or other programs are listed when
+    they can all be found (ADR-20261208-e4a1).
 
     Returns what was shown, for `lifecycle.approve` / `supersede` to check the answer against."""
     divider(f"{position or f'Rule [{inv.status.value}]'} · {inv.id}")
-    typer.echo(f"  Title:  {inv.title}")
+    typer.echo(f"  Title:  {_flat(inv.title)}")
     if inv.critical:  # ADR-20261013-c1a9
         said = "as proposed by the agent; " if inv.status.value == "PROPOSED" else ""
         typer.echo(f"  Critical: yes, always shown to the agent in full ({said}clear it with"
                    f" `seamspec critical {inv.id} --off`)")  # fmt: skip
-    typer.echo(f"  Rule:   {inv.assertion}")
-    typer.echo(f"  Where:  {', '.join(inv.scope.paths)}")
+    typer.echo(f"  Rule:   {_flat(inv.assertion)}")
+    typer.echo(f"  Where:  {plain(', '.join(inv.scope.paths))}")
     typer.echo(f"  Why:    {inv.origin.type}: {cut(inv.origin.text)}")
     for old_id, title, note in replaces(store, inv):
-        typer.echo(f"  Replaces: {old_id} · {title} ({note})")
+        typer.echo(f"  Replaces: {old_id} · {_flat(title)} ({note})")
     card = lifecycle.Shown(inv, None)
     if (decision := lifecycle.linked_decision(store, inv)) is not None:
         card = dataclasses.replace(card, decision_sha256=_show_linked_decision(store, decision, full))
@@ -120,35 +140,40 @@ def show_invariant(store: Store, inv: Invariant, position: str | None = None, fu
     data = harness.read_bytes()  # read once: the card and the hash are of the same bytes
     card = dataclasses.replace(card, harness_sha256=sha256_bytes(data))
     code = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()  # line endings as `read_text` gives them
-    view = testview.analyze(code, inv.verification.harness_path)
+    notes = formatting.warnings(inv, data, store.root)
+    view = testview.analyze(code, inv.verification.harness_path, notes)
     typer.echo(f"  Test:   {view.facts()} (runner: {inv.verification.runner})")
     typer.echo(f"          For entire test script refer to: {inv.verification.harness_path}")
-    for warning in [*view.warnings, *formatting.warnings(inv, data, store.root)]:
-        typer.echo(_style(f"  ! {warning}", bold=True))
+    color = COLORS[view.level]
+    if inv.status == InvStatus.PROPOSED:  # a locked one is only shown to be retired: nothing of it gets approved
+        typer.echo(_style(f"\n  {view.headline}", fg=color, bold=True))
+        for reason in view.reasons:
+            typer.echo(_style(f"    - {reason.text}", fg=COLORS[reason.level]))
+        where = f": {inv.verification.harness_path}" if view.level == testview.RED else ""
+        card = dataclasses.replace(card, attention=(view.level, f"{view.headline}{where}"))
 
     if view.checks:
         how = "read from the test file by SeamSpec" if view.parsed else "lines that look like checks"
         typer.echo(f"\n  What this test checks ({how}):")
         for check in view.checks:
-            typer.echo(f"    {check.line:>4}  {check.text}")
-    if view.outside_lines and not full and not view.whole:  # what reaches outside, not the setup around it
+            typer.echo(f"    {check.line:>4}  {plain(check.text)}")
+    if view.outside_lines and not full:  # what reaches outside, not the setup around it
         names = ", ".join(sorted(view.outside))
         typer.echo(f"\n  Lines that use {names} (the whole test: the file above, or --full):")
-        shown = view.outside_lines[: testview.OUTSIDE_LINES_MAX]
-        for number in shown:
-            typer.echo(f"    {number:>4}  {view.lines[number - 1].strip()}")
-        if more := len(view.outside_lines) - len(shown):
+        lines = view.outside_lines[: testview.OUTSIDE_LINES_MAX]
+        for number in lines:
+            typer.echo(_style(f"    {number:>4}  {plain(view.lines[number - 1].strip())}", fg=color))
+        if more := len(view.outside_lines) - len(lines):
             typer.echo(f"    … and {more} more line(s) that use it: see the file, or --full")
-    if not full and not view.whole:
+    if not full:
         return card
-    why = "" if full else f", shown because {view.whole}"
-    typer.echo(f"\n  The full test (check lines are marked >{why}):")
+    typer.echo("\n  The full test (check lines are marked >):")
     marked = view.check_lines
     for number, line in enumerate(view.lines, 1):
         if number in marked:
-            typer.echo(_style(f"    {number:>4} > {line}", bold=True))
+            typer.echo(_style(f"    {number:>4} > {plain(line)}", bold=True))
         else:
-            typer.echo(_style(f"    {number:>4} | {line}", dim=True))
+            typer.echo(_style(f"    {number:>4} | {plain(line)}", dim=True))
     return card
 
 
@@ -161,7 +186,7 @@ def _show_linked_decision(store: Store, path: Path, full: bool) -> str:
     except (OSError, UnicodeError, adr.AdrError) as exc:
         typer.echo(_style(f"  ! the decision accepted with this rule can't be read: {exc}", bold=True))
         return lifecycle.UNREADABLE
-    typer.echo(f"  Decision: {record.id} · {record.title} (accepted with this rule)")
+    typer.echo(f"  Decision: {record.id} · {_flat(record.title)} (accepted with this rule)")
     typer.echo(f"          For the entire decision refer to: {_rel(store, path)}")
     if full:
         _show_decision_text(record)
@@ -173,7 +198,7 @@ def _show_decision_text(record: adr.Adr) -> None:
     if lines and lines[0] == f"# {record.id}: {record.title}":  # SeamSpec's own heading; both are on the card
         lines = lines[1:]
     for line in lines:
-        typer.echo(f"  {line}" if line else "")
+        typer.echo(f"  {plain(line)}" if line else "")
 
 
 def _gone(item_id: str) -> None:
@@ -396,7 +421,7 @@ def _review_decisions(store: Store, decisions: list[adr.Adr], tally: Tally, full
             _gone(queued.id)
             continue
         divider(f"Proposed decision {n} of {len(decisions)} · {record.id}")
-        typer.echo(f"  Title:  {record.title}")
+        typer.echo(f"  Title:  {_flat(record.title)}")
         typer.echo(f"  Where:  {', '.join(record.scopes) or '(not given)'}")
         if record.path is not None:
             typer.echo(f"  For the entire decision refer to: {_rel(store, record.path)}")
@@ -464,8 +489,8 @@ def _review_dead_ends(store: Store, dead_ends: list[DeadEnd], tally: Tally, seen
         divider(f"Dead end {n} of {len(dead_ends)} · {de.id}")
         typer.echo(f"  Recorded: {de.source}, {de.created_at.date().isoformat()}")
         typer.echo(f"  Where:    {', '.join(de.scope.paths)}")
-        typer.echo(f"  Tried:    {de.approach}")
-        typer.echo(f"  Failed:   {de.failure_symptom}")  # in full: the reason is what the reviewer judges
+        typer.echo(f"  Tried:    {plain(de.approach)}")
+        typer.echo(f"  Failed:   {plain(de.failure_symptom)}")  # in full: the reason is what the reviewer judges
         if _choice("[k]eep  [w]rong, retire it  [q]uit", "kwq", "k") == "w":
             reason = typer.prompt("  Why is it wrong?", default="marked wrong in review")
             lifecycle.retire_dead_end(store, de.id, reason)
@@ -493,17 +518,18 @@ def _review_requests(
         shown = show_invariant(store, inv, f"{where}: the rule that would stop running", full)
         shown = dataclasses.replace(shown, request=req)
         shown_rep: lifecycle.Shown | None = None
-        typer.echo(f"\n  Requested: {req.reason} ({req.requested_at})")
+        typer.echo(f"\n  Requested: {plain(req.reason)} ({req.requested_at})")
         if swap:
             assert rep is not None
             shown_rep = show_invariant(store, rep, f"{where}: its replacement", full)
             typer.echo("")
             if typer.confirm("Run the replacement now to check it fails without your change?", default=True):
                 _red_green(store, cfg, shown_rep)
+            attention(shown_rep)
             typer.echo(f"  One decision: approving locks {rep.id} and then retires {inv.id}.")
             keys, prompt = "adsq", "[a]pprove the replacement and retire the old rule  [d]ecline  [s]kip  [q]uit"
         elif rep is not None and rep.status == InvStatus.LOCKED:
-            typer.echo(f"  Replacement: {rep.id} · {rep.title} (already locked)")
+            typer.echo(f"  Replacement: {rep.id} · {_flat(rep.title)} (already locked)")
             keys, prompt = "adsq", "[a]pprove: retire the old rule  [d]ecline request  [s]kip  [q]uit"
         elif req.replacement_id:
             state = rep.status.value if rep is not None else "missing"
@@ -592,6 +618,7 @@ def _review_proposals(
         typer.echo("")
         if typer.confirm("Run it now to check it fails without your change?", default=True):
             _red_green(store, cfg, shown)
+        attention(shown)
         key = _choice("[a]pprove  [r]eject  [s]kip  [q]uit", "arsq", "s")
         if key == "a":
             if not config_ok:

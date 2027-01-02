@@ -75,7 +75,8 @@ seamspec review
 
 For each proposed rule, you see:
 - the rule, where it applies and why it was proposed;
-- what the test checks, and where the test file is (`seamspec review --full` prints every test; for a test that uses the network or runs other programs, the lines that do so are listed too, and the whole test is printed when they can't all be listed);
+- what the test checks, and where the test file is (read it in your editor, or print it with `seamspec review --full`);
+- how much attention the test needs, and why: **RED** (read the test file first: for example, it can use the network), **YELLOW** (take a look: for example, it runs other programs, and those lines are listed) or **GREEN** (none of the usual warning signs; that doesn't mean the test is good);
 - whether it **fails without the change** (proof the test protects something real).
 
 Answer `a` to approve, `r` to reject (optionally recording why as a dead end), `s` to skip, or `q` to stop. Before deciding, you can ask the agent for `/seamspec:explain`: a separate, read-only reviewer agent that didn't write the rules explains each one in plain words.

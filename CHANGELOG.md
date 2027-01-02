@@ -9,11 +9,16 @@ All notable changes to SeamSpec are listed here. The format follows [Keep a Chan
 - `seamspec verify --proposed` refuses a Go test that `gofmt` would change, and shows the difference: once a test is locked, formatting it would count as tampering.
 
 ### Changed
+- **`seamspec review` no longer prints a whole test, unless you ask with `--full`.** Each proposed rule now says how much attention its test needs, in color and in words, with the reasons: **RED** (read the test file first: it can use the network, no checks were found, or SeamSpec can't list everything it might run), **YELLOW** (take a look: it runs other programs, and those lines are on the card, or it is longer than 200 lines) or **GREEN** (none of these signs; it doesn't mean the test is good). The level is repeated right above the question.
+- More libraries count as network use or other programs: cloud, SSH, mail, database and AI clients, and `asyncio`'s functions that open connections or start programs.
+- A test counts as long from 200 lines, not 80.
 - In strict mode, the CODEOWNERS block names only the rule tests, not the whole folder, when a runner keeps them in a folder that isn't SeamSpec's own (only possible with a `harness_dir` you wrote yourself).
 - `seamspec review` says to commit the folder of the rule tests too when it is outside `.seamspec/` (`tests/seamspec/`, `internal/seamspec/`).
-- A test in a language SeamSpec can't read is shown in full in `seamspec review`.
+- A test in a language SeamSpec can't read is RED in `seamspec review`.
 
 ### Fixed
+- A test that imports `urllib.parse`, `http.HTTPStatus`, `requests.exceptions` or only types is no longer taken for one that uses the network.
+- A rule's title or test can't draw over the review card with line breaks or terminal control codes.
 - In a project with an editable Python install (`uv sync`, `pip install -e`), *"Fails without your change"* said *COULDN'T TELL* for every vitest rule. Vitest starts no Python, so the check can answer.
 - In such a project, with the virtualenv activated, a vitest rule whose test starts Python itself was checked against the files on disk instead of the staged ones. It now uses the staged files, like a pytest rule. A runner that is a script in the repository itself (`./check`) counts as one that may start Python: stage all your changes when the commit check asks for it.
 

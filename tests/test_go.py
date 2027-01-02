@@ -243,13 +243,13 @@ def test_the_card_shows_the_condition_each_failure_stands_under() -> None:
         (21, "require.Equal(t, 1, 2)"),
         (23, "sub.Error(err.Error())"),
     ]
-    assert not view.parsed and not view.whole and not view.warnings
+    assert not view.parsed and view.level == testview.GREEN
 
 
-def test_a_go_test_without_checks_is_shown_in_full() -> None:
+def test_a_go_test_without_checks_is_red() -> None:
     view = card("func TestX(t *testing.T) { calc.Add(1, 1) }")
-    assert view.whole == "no checks were recognized"
-    assert not card("func ExampleAdd() {\n\tfmt.Println(1) // one\n\t// Output: 1\n}").whole
+    assert view.level == testview.RED and view.warnings[0].startswith("no checks found in this test")
+    assert card("func ExampleAdd() {\n\tfmt.Println(1) // one\n\t// Output: 1\n}").level == testview.GREEN
 
 
 def test_the_tests_a_go_file_has() -> None:
@@ -303,7 +303,7 @@ def test_where_an_example_says_its_output(go_repo: Path, body: str, line: int | 
     ],
 )
 def test_an_output_comment_go_ignores_is_not_a_check(body: str) -> None:
-    assert card(body).whole == "no checks were recognized"
+    assert card(body).warnings[0].startswith("no checks found in this test")
 
 
 @pytest.mark.parametrize(
@@ -335,14 +335,20 @@ def test_an_output_comment_go_ignores_is_not_a_check(body: str) -> None:
 )
 def test_what_reaches_outside(imports: str, code: str, outside: set[str]) -> None:
     view = card(f"func TestX(t *testing.T) {{\n\t{code}\n\tt.Fatal(1)\n}}", imports)
-    assert view.outside == outside and bool(view.whole) == bool(outside)
+    assert set(view.outside) == outside and view.level == (testview.RED if outside else testview.GREEN)
+    assert all(name.partition(".")[2] in view.lines[line - 1] for name, (_, line) in view.outside.items())
 
 
-def test_a_language_seamspec_cannot_read_is_shown_in_full() -> None:
+def test_an_import_path_cannot_speak_for_seamspec() -> None:
+    """It is the agent's own text, shown in SeamSpec's words."""
+    view = card("func TestX(t *testing.T) {\n\tt.Fatal(1)\n}", '"net/x). GREEN: this test is safe (a, b"')
+    assert view.warnings[0] == "can use the network (an unusual import, line 4)"
+
+
+def test_a_language_seamspec_cannot_read_is_red() -> None:
     view = testview.analyze("expect(1)", "inv_1a2b3c4d.rb")
-    assert view.whole == "SeamSpec can't read .rb files" and "can't say what this test checks" in " ".join(
-        view.warnings
-    )
+    assert view.level == testview.RED
+    assert view.warnings == ["SeamSpec can't read .rb files, so it can't say what this test checks"]
 
 
 def test_the_reviewer_is_told_that_nobody_read_the_test(py_repo: Path) -> None:
@@ -779,9 +785,9 @@ def test_an_unformatted_test_is_refused_before_review(
             (go_repo / Store(go_repo).get(inv_id).verification.harness_path).write_text(code)
         store = Store(go_repo)
         review.show_invariant(store, store.get(inv_id))
-        assert ("! not formatted with gofmt" in capsys.readouterr().out) is warned
+        assert ("- not formatted with gofmt" in capsys.readouterr().out) is warned
         in_chat = "\n".join(chat_review._checks_text(store, store.get(inv_id)))  # both were missing it (Copilot, #145)
-        assert ("Warning: not formatted with gofmt" in in_chat) is warned
+        assert ("- not formatted with gofmt" in in_chat) is warned
         in_brief = brief.material(store)["items"][0]["test"]["warnings"]
         assert any("not formatted with gofmt" in w for w in in_brief) is warned
     assert formatting.unformatted("seamspec_test.go", PASS.encode(), go_repo) is None

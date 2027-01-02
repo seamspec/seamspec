@@ -130,6 +130,7 @@ def test_the_dialog_leads_with_the_summary_and_the_check_list(project: Path) -> 
         "│ Title:",
         "│ Rule:",
         "Test: 5 lines · 1 check",
+        "GREEN · nothing found",
         "What this test checks (read from the test file by SeamSpec):",
         "│ line 5: assert backoff_delay(100) <= 30",
         "Red-green: not run",
@@ -389,6 +390,7 @@ def test_replacement_is_approved_in_chat_before_the_old_rule_is_retired(project:
     order = ["The test that would stop running:", "Test: 5 lines · 1 check", "What this test checks",
              "│ line 5: assert backoff_delay(100) <= 30", "│ def test_cap():", "supersede: the rule stops"]  # fmt: skip
     assert [dialog.index(part) for part in order] == sorted(dialog.index(part) for part in order), dialog
+    assert "GREEN · " not in dialog  # nothing of the old test gets approved (ADR-20270101-7c32)
     assert out["reviewed"] == [
         f"{new}: approved (LOCKED)",
         f"{old}: superseded by {new} (The SLA allows 60 seconds now)",

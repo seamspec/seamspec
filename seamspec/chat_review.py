@@ -148,10 +148,12 @@ def _checks_text(store: Store, inv: Invariant) -> list[str]:
     harness = store.root / inv.verification.harness_path
     if not harness.is_file():
         return []
-    view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.harness_path)
+    notes = formatting.warnings(inv, harness.read_bytes(), store.root)
+    view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.harness_path, notes)
     how = "read from the test file by SeamSpec" if view.parsed else "lines that look like checks"
-    warnings = [*view.warnings, *formatting.warnings(inv, harness.read_bytes(), store.root)]
-    lines = [f"Test: {view.facts()}", *(f"Warning: {w}" for w in warnings)]
+    lines = [f"Test: {view.facts()}"]
+    if inv.status == InvStatus.PROPOSED:  # a locked one is only shown to be retired
+        lines += [view.headline, *(f"- {r.text}" for r in view.reasons)]
     if view.checks:
         lines += [f"What this test checks ({how}):", *(_quote(f"line {c.line}: {c.text}") for c in view.checks)]
     return lines

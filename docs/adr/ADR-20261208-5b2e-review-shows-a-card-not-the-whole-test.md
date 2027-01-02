@@ -25,6 +25,8 @@ After testing SeamSpec widely on their own projects (2026-12), the owner found t
    - Warnings stay (no checks found, a long test, network or other-program imports). **A test that uses network or other-program modules or calls** (`testview.PY_OUTSIDE` and `os.system`-style calls; `JS_OUTSIDE`, a dynamic `import()` or `require()` whose target isn't a plain string, a bare `fetch(` or `new WebSocket`) **is always shown in full**, with the reason on the heading line, and so is **a test with no recognized checks** or **a Python test that couldn't be parsed**, where the check list can't stand in for the code (Gemini review R13-F01): that is the case where the code itself is what to read before it runs on every commit.
    - `--full` on `seamspec review`, `approve` and `supersede` prints every test in full, as before.
 
+   *Amended by ADR-20270101-7c32:* the whole test is printed only with `--full`; the card says RED, YELLOW or GREEN and why.
+
    *Amended by ADR-20261208-e4a1:* a test that reaches outside now shows the lines that do so on its card; the whole test is printed only when those lines can't all be listed.
 3. **Decisions** get the same treatment: title, where, and `For the entire decision refer to: <path>`; `--full` prints the text.
 4. **Unchanged:** dead ends (four short lines; the reason is shown in full on purpose, since it is what the reviewer judges), runner config changes (the exact commands that will run, shown in full), red-green, and chat dialogs (§11.5, off by default), which keep the full test because a dialog has no file to point to.

@@ -932,6 +932,7 @@ def approve(
         confirm_config = review_mod.show_config_changes(store, cfg)
         if not typer.confirm("Confirm these runner config changes too?", default=False):
             raise _fail("not approved: runner config changes not confirmed (see `seamspec review`)")
+    review_mod.attention(shown)
     if not typer.confirm(f"Run this test and lock {inv_id}?", default=False):
         raise _fail("not approved", code=1)
     try:
