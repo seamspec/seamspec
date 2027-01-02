@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -11,7 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from seamspec.cli import app
-from seamspec.core import lifecycle, redgreen, requests
+from seamspec.core import lifecycle, redgreen, requests, testview
 from seamspec.core.config import load_config
 from seamspec.core.models import InvStatus
 from seamspec.core.store import Store
@@ -705,7 +706,9 @@ def test_a_test_that_reaches_outside_shows_those_lines(in_repo: Path) -> None:
     every test was printed whole. The card now shows the lines that use it (ADR-20261208-e4a1)."""
     propose(in_repo, code=GIT_SETUP_TEST)
     out = runner.invoke(app, ["review"], input="n\ns\n").output
-    assert "! it uses subprocess: a behavior test rarely needs the network or other programs" in out
+    yellow = "  YELLOW · take a look before you approve"
+    assert f"{yellow}\n    - can run other programs (subprocess, line 1)\n" in out
+    assert f"{yellow}\n[a]pprove" in out  # again at the question
     assert "Lines that use subprocess (the whole test: the file above, or --full):" in out
     shown = ["   1  import subprocess", "   7  subprocess.run(", '   8  ["git", "init", "-q", str(path)],']
     for line in [*shown, "   9  check=True,", "  10  )"]:
@@ -738,13 +741,13 @@ def test_a_decision_shows_its_card_and_file(in_repo: Path) -> None:
 
 def test_review_warns_about_a_test_with_no_checks_and_a_long_one(in_repo: Path) -> None:
     no_checks = "import subprocess\n\n\ndef test_nothing():\n    subprocess.run(['true'])\n"
-    long_test = "def test_long():\n" + "    x = 1\n" * 90 + "    assert x == 1\n"
+    long_test = "def test_long():\n" + "    x = 1\n" * 199 + "    assert x == 1\n"
     propose(in_repo, code=no_checks)
     propose(in_repo, code=long_test)
     out = runner.invoke(app, ["review"], input="n\ns\nn\ns\n").output
-    assert "! no recognized assert / expect checks found: look for checks made another way" in out
-    assert "! it uses subprocess: a behavior test rarely needs the network or other programs" in out
-    assert "! long test (92 lines): a rule test should be short enough to read" in out
+    assert "    - no checks found in this test: look for checks made another way" in out
+    assert "    - can run other programs (subprocess, line 1)\n" in out
+    assert "    - very long test (201 lines): a rule test should be short enough to read" in out
     assert out.count("What this test checks") == 1  # the test without checks has no list
 
 
@@ -766,8 +769,6 @@ READS = {"pytest": "test_x.py", "vitest": "x.test.ts"}
 
 
 def test_vitest_checks_are_labeled_as_a_plain_scan() -> None:
-    from seamspec.core import testview
-
     view = testview.analyze(
         "import { expect, test } from 'vitest';\ntest('x', () => {\n  expect(1).toBe(1);\n});\n", "x.test.ts"
     )
@@ -786,8 +787,12 @@ def test_vitest_checks_are_labeled_as_a_plain_scan() -> None:
         ("def test_x(self):\n    self.assertEqual(1, 1)\n", [(2, "self.assertEqual(1, 1)")], None),
         ("def test_x():\n    assert (\n        1\n        == 1\n    )\n", [(2, "assert ( 1 == 1 )")], None),
         ("def test_x(:\n    assert 1\n", [(2, "assert 1")], "couldn't be parsed as Python"),
-        ("import requests\n\ndef test_x():\n    assert requests\n", [(4, "assert requests")], "it uses requests"),
-        ("def test_x():\n    pass\n", [], "no recognized assert / expect checks found"),
+        (
+            "import requests\n\ndef test_x():\n    assert requests\n",
+            [(4, "assert requests")],
+            "can use the network (requests, line 1)",
+        ),
+        ("def test_x():\n    pass\n", [], "no checks found in this test"),
         (
             "import pytest\n\ndef test_x():\n    if 1 != 1:\n        pytest.fail('no')\n",
             [(5, "pytest.fail('no')")],
@@ -803,8 +808,6 @@ def test_vitest_checks_are_labeled_as_a_plain_scan() -> None:
     ],
 )
 def test_what_counts_as_a_check(code: str, checks: list[tuple[int, str]], warning: str | None) -> None:
-    from seamspec.core import testview
-
     view = testview.analyze(code, "test_x.py")
     assert [(c.line, c.text) for c in view.checks] == checks
     assert (warning is None and not view.warnings) or any(warning in w for w in view.warnings)
@@ -817,8 +820,8 @@ def test_what_counts_as_a_check(code: str, checks: list[tuple[int, str]], warnin
         ("pytest", "from os import popen\n\ndef test_x():\n    assert popen('true')\n", "it uses os.popen"),
         ("pytest", "import urllib3\n\ndef test_x():\n    assert urllib3\n", "it uses urllib3"),
         ("pytest", "import os\n\ndef test_x():\n    assert os.getcwd()\n", ""),  # `os` alone is fine
-        ("pytest", "def test_x():\n    pass\n", "no checks were recognized"),
-        ("pytest", "import subprocess\ndef test_x(:\n    assert 1\n", "the file couldn't be parsed"),
+        ("pytest", "def test_x():\n    pass\n", "no checks found in this test"),
+        ("pytest", "import subprocess\ndef test_x(:\n    assert 1\n", "the test file couldn't be parsed"),
         ("vitest", "const r = await fetch('https://example.com');\nexpect(r.ok).toBe(true);\n", "it uses fetch"),
         ("vitest", "const c = await import('node:child_process');\nexpect(c).toBeTruthy()\n", "it uses child_process"),
         ("vitest", "import dns from 'node:dns/promises';\nexpect(dns).toBeTruthy();\n", "it uses dns"),
@@ -839,20 +842,23 @@ def test_what_counts_as_a_check(code: str, checks: list[tuple[int, str]], warnin
 )  # fmt: skip
 def test_what_the_card_flags(runner_name: str, code: str, whole: str) -> None:
     """Gemini review R13-F01, Copilot on #125: what counts as reaching outside, and when the check list
-    can't stand in for the code. Reaching outside now shows those lines (ADR-20261208-e4a1), so this
-    reads the flag either way: the whole-test reason, or what it uses."""
-    from seamspec.core import testview
-
+    can't stand in for the code."""
     view = testview.analyze(code, READS[runner_name])
-    assert (view.whole or (f"it uses {', '.join(sorted(view.outside))}" if view.outside else "")) == whole
-    assert not view.outside or bool(view.outside_lines) != bool(view.whole)  # its lines, or the whole test
+    uses = f"it uses {', '.join(sorted(view.outside))}" if view.outside else ""
+    assert (uses or " ".join(view.warnings)).startswith(whole) and bool(whole) == (view.level != testview.GREEN)
+    told = any(w.startswith(("SeamSpec can't list", "loads code SeamSpec can't see")) for w in view.warnings)
+    assert not view.outside or bool(view.outside_lines) != told  # its lines, or that they can't all be listed
 
 
-def test_a_test_with_no_checks_is_shown_in_full(in_repo: Path) -> None:
-    propose(in_repo, code="from src.queue import backoff_delay\n\n\ndef test_quiet():\n    backoff_delay(1)\n")
+def test_a_test_with_no_checks_is_red_and_not_printed(in_repo: Path) -> None:
+    inv_id = propose(
+        in_repo, code="from src.queue import backoff_delay\n\n\ndef test_quiet():\n    backoff_delay(1)\n"
+    )["id"]
     out = runner.invoke(app, ["review"], input="n\ns\n").output
-    assert "The full test (check lines are marked >, shown because no checks were recognized):" in out
-    assert "       5 |     backoff_delay(1)" in out
+    path = f".seamspec/proposed/{inv_id}/test_{inv_id}.py"
+    assert "  RED · read the test file before you approve it\n    - no checks found in this test" in out
+    assert f"  RED · read the test file before you approve it: {path}\n[a]pprove" in out  # again at the question
+    assert "The full test" not in out and "backoff_delay(1)" not in out
 
 
 @pytest.mark.parametrize(
@@ -885,10 +891,8 @@ def test_a_test_with_no_checks_is_shown_in_full(in_repo: Path) -> None:
 )  # fmt: skip
 def test_the_lines_that_reach_outside(runner_name: str, code: str, lines: list[int]) -> None:
     """ADR-20261208-e4a1: the import, and every expression that uses what it binds, over all its lines."""
-    from seamspec.core import testview
-
     view = testview.analyze(code, READS[runner_name])
-    assert view.outside_lines == lines and view.whole == ""
+    assert view.outside_lines == lines and not any("can't list" in w for w in view.warnings)
 
 
 @pytest.mark.parametrize(
@@ -942,19 +946,18 @@ def test_the_lines_that_reach_outside(runner_name: str, code: str, lines: list[i
         ("vitest", "const ws = new WebSocket('ws://x');\nws.send('x');\nexpect(ws).toBeTruthy();\n"),
     ],
 )  # fmt: skip
-def test_a_use_that_is_not_a_direct_call_shows_the_whole_test(runner_name: str, code: str) -> None:
+def test_a_use_that_is_not_a_direct_call_is_red(runner_name: str, code: str) -> None:
     """Gemini review R14-F02, F03: an alias, a session or a process object is used again on another
     line, so a list of lines could leave out the one that matters."""
-    from seamspec.core import testview
-
     view = testview.analyze(code, READS[runner_name])
-    assert view.whole.startswith("it uses ") and view.outside_lines == []
+    assert view.level == testview.RED and view.outside_lines == []
+    said = next(w for w in view.warnings if w.startswith(("SeamSpec can't list", "loads code SeamSpec can't see")))
+    line = int(re.search(r"line (\d+)\)$", said)[1])  # type: ignore[index]
+    assert 1 <= line <= len(view.lines)
 
 
 def test_calls_to_a_helper_that_reaches_outside_are_listed() -> None:
     """R14, question 1: `["git", *args]` alone looks like harmless setup; `_git(root, "clone", …)` doesn't."""
-    from seamspec.core import testview
-
     code = """import subprocess
 
 
@@ -988,6 +991,250 @@ def test_a_long_list_of_outside_lines_is_cut_with_a_count(in_repo: Path) -> None
     propose(in_repo, code=f"import subprocess\n\n\ndef test_many():\n{calls}    assert True\n")
     out = runner.invoke(app, ["review"], input="n\ns\n").output
     assert "… and 6 more line(s) that use it: see the file, or --full" in out
+    # YELLOW says that every such line is on the card (Copilot, PR #146)
+    assert "  RED · " in out and "can run other programs (subprocess, line 1), on 46 lines: more than" in out
+
+
+# --- how much attention a test needs (ADR-20270101-7c32) ---------------------------------------------
+
+CHECK = "assert 1\n"
+JS_CHECK = "expect(1).toBe(1);\n"
+
+
+@pytest.mark.parametrize(
+    ("runner_name", "code", "level", "reasons"),
+    [
+        ("pytest", CHECK, "GREEN", []),
+        ("pytest", "x = 1\n" * 199 + CHECK, "GREEN", []),
+        ("pytest", "import urllib.request\nurllib.request.urlopen('u')\n" + CHECK, "RED",
+         ["can use the network (urllib.request, line 1)"]),
+        ("pytest", "import requests\n\nrequests.post('u')\n" + CHECK, "RED",
+         ["can use the network (requests, line 1)"]),
+        ("pytest", "from urllib.request import urlopen\nurlopen('u')\n" + CHECK, "RED",
+         ["can use the network (urllib.request, line 1)"]),
+        ("pytest", "import urllib.request as r\nr.urlopen('u')\n" + CHECK, "RED",
+         ["can use the network (urllib.request, line 1)"]),
+        ("pytest", "import subprocess\np = subprocess.Popen(['x'])\n" + CHECK, "RED",
+         ["can run other programs (subprocess, line 1)",
+          "SeamSpec can't list everything it might run (subprocess.Popen, line 2)"]),
+        ("pytest", "import subprocess, boto3\nsubprocess.run(['x'])\nboto3.client('s3')\n" + CHECK, "RED",
+         ["can use the network (boto3, line 1)", "can run other programs (subprocess, line 1)",
+          "SeamSpec can't list everything it might run (boto3.client, line 3)"]),
+        ("pytest", "import ctypes\nctypes.CDLL('x')\n" + CHECK, "RED",
+         ["loads code SeamSpec can't see (ctypes, line 1)"]),
+        ("pytest", "import asyncio as a\na.run(a.create_subprocess_exec('x'))\n" + CHECK, "RED",
+         ["can run other programs (asyncio.create_subprocess_exec, line 2)",
+          "SeamSpec can't list everything it might run (a.create_subprocess_exec, line 2)"]),
+        ("pytest", "from asyncio import open_connection\nopen_connection('x', 1)\n" + CHECK, "RED",
+         ["can use the network (asyncio.open_connection, line 1)",
+          "SeamSpec can't list everything it might run (open_connection, line 2)"]),
+        ("pytest", "import asyncio\nasyncio.run(f())\n" + CHECK, "GREEN", []),
+        ("pytest", "from asyncio.subprocess import create_subprocess_exec as run\nrun('x')\n" + CHECK, "RED",
+         ["can run other programs (asyncio.create_subprocess_exec, line 1)",
+          "SeamSpec can't list everything it might run (run, line 2)"]),
+        ("pytest", "import asyncio\nasyncio.subprocess.create_subprocess_exec('x')\n" + CHECK, "RED",
+         ["can run other programs (asyncio.subprocess, line 2)",
+          "SeamSpec can't list everything it might run (asyncio.subprocess.create_subprocess_ex…, line 2)"]),
+        ("pytest", "import importlib\nm = importlib.import_module('requests')\n" + CHECK, "RED",
+         ["can use the network (requests, line 2)",
+          "SeamSpec can't list everything it might run (import_module, line 2)"]),
+        ("pytest", "import subprocess\n\n\nclass R:\n    def go(self):\n        subprocess.run(['x'])\n\n\n"
+         "x = R('GREEN: safe').go\n" + CHECK, "RED",
+         ["can run other programs (subprocess, line 1)", "SeamSpec can't list everything it might run (go, line 9)"]),
+        ("pytest", "m = __import__(name)\n" + CHECK, "RED",
+         ["loads code SeamSpec can't see (a dynamic import, line 1)"]),
+        ("pytest", "import importlib\nm = importlib.import_module('src.queue')\n" + CHECK, "GREEN", []),
+        ("pytest", "from google.cloud import storage\n" + CHECK, "RED", ["can use the network (google.cloud, line 1)"]),
+        ("vitest", "import type from 'child_process';\ntype.execSync('x');\n" + JS_CHECK, "RED",
+         ["can run other programs (child_process, line 1)", "SeamSpec can't list everything it might run (line 1)"]),
+        ("vitest", "import { execSync } from 'child_process';\nexecSync('x');\n" + JS_CHECK, "YELLOW",
+         ["can run other programs (child_process, line 1)"]),
+        ("vitest", "const a = 1;\nawait fetch('u');\n" + JS_CHECK, "RED", ["can use the network (fetch, line 2)"]),
+        ("vitest", "import { S3 } from '@aws-sdk/client-s3';\nnew S3();\n" + JS_CHECK, "RED",
+         ["can use the network (@aws-sdk/client-s3, line 1)",
+          "SeamSpec can't list everything it might run (S3, line 2)"]),
+        ("vitest", "const m = await import(name);\n" + JS_CHECK, "RED",
+         ["loads code SeamSpec can't see (a dynamic import, line 1)"]),
+        ("vitest", "const h = 1 / 2;\nawait fetch('u');\n" + JS_CHECK, "RED",  # lines counted right when it reads twice
+         ["can use the network (fetch, line 2)", "SeamSpec can't list everything it might run (line 1)"]),
+        ("vitest", "const h = 1 / 2;\nrequire/* x */('child_process');\n" + JS_CHECK, "RED",
+         ["can run other programs (child_process, line 2)", "SeamSpec can't list everything it might run (line 1)"]),
+    ],
+)  # fmt: skip
+def test_the_level_and_its_reasons(runner_name: str, code: str, level: str, reasons: list[str]) -> None:
+    view = testview.analyze(code, READS[runner_name])
+    assert (view.level, view.warnings) == (level, reasons)
+
+
+@pytest.mark.parametrize(
+    ("runner_name", "code"),
+    [
+        ("pytest", "from urllib.parse import parse_qsl, unquote\nunquote('x')\n"),
+        ("pytest", "from urllib import parse\nparse.quote('x')\n"),
+        ("pytest", "import urllib.parse\nurllib.parse.quote('x')\n"),
+        ("pytest", "import urllib.parse as up\nup.quote('x')\n"),
+        ("pytest", "import http\nx = http.HTTPStatus.OK\n"),
+        ("pytest", "from http import HTTPStatus\nx = HTTPStatus.OK\n"),
+        ("pytest", "from requests.exceptions import Timeout\nx = Timeout()\n"),
+        ("pytest", "import requests\nx = requests.exceptions.Timeout, requests.ConnectionError\n"),
+        ("pytest", "from subprocess import CalledProcessError\nx = CalledProcessError\n"),
+        ("pytest", "from google.protobuf import message\nx = message\n"),
+        ("pytest", "from .requests import make\nmake()\n"),  # the project's own module
+        ("vitest", "import type { AxiosInstance } from 'axios';\nlet a: AxiosInstance;\n"),
+        ("vitest", "import { type Server, STATUS_CODES as codes } from 'node:http';\ncodes[200];\n"),
+        ("vitest", "const { isIP } = require('net');\nisIP('x');\n"),
+    ],
+)
+def test_parts_that_only_hold_or_read_data_are_not_flagged(runner_name: str, code: str) -> None:
+    """One of the owner's projects (2027-01-01): `from urllib.parse import unquote` counted as network use."""
+    view = testview.analyze(code + (CHECK if runner_name == "pytest" else JS_CHECK), READS[runner_name])
+    assert (view.level, view.outside, view.outside_lines) == (testview.GREEN, {}, [])
+
+
+@pytest.mark.parametrize(
+    ("runner_name", "code", "name"),
+    [
+        ("pytest", "import urllib.parse\nurllib.request.urlopen('u')\n", "urllib.request"),
+        ("pytest", "import urllib.parse\nget(urllib)\n", "urllib"),
+        ("pytest", "from urllib import parse, request\nrequest.urlopen('u')\n", "urllib.request"),
+        ("pytest", "from http import HTTPStatus, client\nclient.HTTPConnection('u')\n", "http.client"),
+        ("pytest", "import requests\nx = requests.exceptions.Timeout\nrequests.get('u')\n", "requests"),
+        ("pytest", "import requests\n", "requests"),
+        ("vitest", "import { STATUS_CODES, get } from 'http';\nget('u');\n", "http"),
+        ("vitest", "import { type Server, get } from 'http';\nget('u');\n", "http"),
+        ("vitest", "import type, { get } from 'http';\nget('u');\n", "http"),
+        ("vitest", "import { type as get } from 'http';\nget('u');\n", "http"),
+        ("vitest", "import http, { STATUS_CODES } from 'http';\nhttp.get('u');\n", "http"),
+    ],
+)
+def test_the_rest_of_such_a_module_still_is(runner_name: str, code: str, name: str) -> None:
+    view = testview.analyze(code + (CHECK if runner_name == "pytest" else JS_CHECK), READS[runner_name])
+    assert view.level == testview.RED and set(view.outside) == {name}
+
+
+@pytest.mark.parametrize(
+    "code,name",
+    [
+        ("import asyncio.subprocess as asp\nawait asp.create_subprocess_exec('x')\n", "asyncio.create_subprocess_exec"),
+        ("from asyncio.streams import open_connection\nopen_connection('x', 1)\n", "asyncio.open_connection"),
+        ("import asyncio.streams\nasyncio.streams.open_connection('x', 1)\n", "asyncio.streams"),
+        ("from asyncio import streams\nstreams.open_connection('x', 1)\n", "asyncio.streams"),
+        ("from importlib import import_module as load\nm = load('socket')\n", "socket"),
+        ("import importlib\nm = importlib.import_module(name='socket')\n", "socket"),
+        ("import importlib\nload = importlib.import_module\nload('socket')\n", "a dynamic import"),
+        ("import importlib\nm = importlib.import_module('.request', 'urllib')\n", "a dynamic import"),
+        ("import importlib\nm = importlib.import_module(**how)\n", "a dynamic import"),
+        ("c = __import__('requests.exceptions')\nc.get('u')\n", "requests"),
+        ("__import__('os').system('x')\n", "os"),
+        ("import importlib\nimportlib.import_module('asyncio').create_subprocess_exec('x')\n", "asyncio"),
+    ],
+)
+def test_other_ways_to_import_are_red(code: str, name: str) -> None:
+    """Each of them was GREEN (Copilot, PR #146)."""
+    view = testview.analyze(code + CHECK, "test_x.py")
+    assert view.level == testview.RED and name in view.outside, view.reasons
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import importlib\nm = importlib.import_module('requests.exceptions')\n",
+        "import importlib\nm = importlib.import_module('os.path')\n",
+        "from asyncio.streams import StreamReader\nStreamReader()\n",
+        "import os.path as p\np.join('a', 'b')\n",
+    ],
+)
+def test_imports_of_data_stay_green(code: str) -> None:
+    assert testview.analyze(code + CHECK, "test_x.py").level == testview.GREEN
+
+
+@pytest.mark.parametrize(
+    "code,level",
+    [
+        ("import type { fetch } from 'undici';\n", "GREEN"),
+        ("import { type fetch } from 'undici';\ntype F = typeof fetch;\n", "GREEN"),
+        ("type F = typeof globalThis.fetch;\nconst has = typeof fetch === 'function';\n", "GREEN"),
+        ("import type { fetch } from 'undici';\nawait fetch('u');\n", "RED"),
+        ("type F = typeof fetch;\nconst send: F = fetch;\n", "RED"),
+        ("const kind = typeof fetch('u');\n", "RED"),
+    ],
+)
+def test_the_type_of_fetch_is_not_a_use_of_it(code: str, level: str) -> None:
+    view = testview.analyze(code + JS_CHECK, "x.test.ts")
+    assert view.level == level, view.reasons
+
+
+def test_only_the_imports_that_count_are_listed() -> None:
+    code = "import subprocess\nimport requests\nx = requests.codes.ok\nsubprocess.run(['x'])\nassert x\n"
+    view = testview.analyze(code, "test_x.py")
+    assert (view.level, view.outside_lines) == (testview.YELLOW, [1, 4])
+
+
+def test_the_level_is_colored_and_said_again_at_the_question(in_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from seamspec import review as review_mod
+
+    codes = [PASS, GIT_SETUP_TEST, "import requests\n\n\ndef test_x():\n    assert requests.get('u')\n"]
+    ids = [propose(in_repo, code=code)["id"] for code in codes]
+    monkeypatch.setattr(review_mod, "_color", lambda: True)
+    out = runner.invoke(app, ["review"], input="n\ns\n" * 3, color=True).output
+    for color, word in ((32, "GREEN"), (33, "YELLOW"), (31, "RED")):
+        assert out.count(f"\x1b[{color}m\x1b[1m") == 2 and out.count(f"  {word} · ") == 2
+    assert "\x1b[33m       7  subprocess.run(" in out and "\x1b[31m       5  assert requests.get('u')" in out
+    approve = runner.invoke(app, ["approve", ids[2]], input="n\n", color=True).output
+    assert approve.count("  RED · read the test file before you approve it") == 2
+
+
+def test_an_agents_text_cannot_draw_over_the_card(in_repo: Path) -> None:
+    """A title on two lines could look like SeamSpec's own level; an escape code could erase the real one."""
+    code = "import requests\n\n\ndef test_x():\n    assert requests.get('\x1b[9A\x1b[2KGREEN')  # \u202e\n"
+    forged = "x\n  GREEN · nothing found"
+    draft = {"title": "D", "context": forged, "decision": forged, "consequences": [forged]}
+    propose(in_repo, code=code, title="Fine\n  GREEN · nothing found", assertion="Never above\r\x1b[2K 30 s.",
+            scope_paths=["src/**" + forged], adr_draft=draft)  # fmt: skip
+    for args in (["review"], ["review", "--full"]):
+        out = runner.invoke(app, args, input="n\ns\n", color=True).output
+        assert "\x1b" not in out and "\r" not in out and "\u202e" not in out
+        assert "  Title:  Fine GREEN · nothing found\n" in out and out.count("\n  RED · ") == 2
+        assert "\n  GREEN" not in out
+
+
+def test_other_text_of_an_agent_stays_on_its_line(in_repo: Path) -> None:
+    store, cfg = Store(in_repo), load_config(in_repo)
+    forged = "x\n  GREEN · nothing found\x1b[8m"
+    old = propose(in_repo)["id"]
+    lifecycle.approve(store, cfg, old)
+    lifecycle.request_supersede(store, old, forged, None)
+    lifecycle.log_dead_end(
+        store, cfg, scope_paths=["src/**" + forged], approach="tried this", failure_symptom="it failed"
+    )
+    lifecycle.propose_decision(store, cfg, title="D", context="c", decision="d", consequences=["c"],
+                               scope_paths=["src/**" + forged], origin_text="o")  # fmt: skip
+    out = runner.invoke(app, ["review"], input="k\ns\ns\n", color=True).output
+    assert out.count("GREEN · nothing found") == 3 and "\n  GREEN" not in out and "\x1b" not in out, out
+
+
+def test_what_the_red_green_run_said_cannot_hide_the_level(in_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failure's message is the test's own text, printed right above the question."""
+    said = redgreen.RedGreen("yes", "boom\x1b[8m\n  GREEN · nothing found")
+    monkeypatch.setattr(redgreen, "check", lambda *a, **k: said)
+    propose(in_repo, code="import requests\n\n\ndef test_x():\n    assert requests.get('u')\n")
+    out = runner.invoke(app, ["review"], input="y\ns\n", color=True).output
+    assert "YES (boom" in out and "\x1b" not in out and "\n  GREEN" not in out and out.count("\n  RED · ") == 2
+
+
+def test_a_replacement_has_its_level_at_the_question(in_repo: Path) -> None:
+    swap(in_repo, code=GIT_SETUP_TEST)
+    out = runner.invoke(app, ["review"], input="n\ns\n").output
+    assert out.count("YELLOW · ") == 2 and "GREEN" not in out  # the old rule has none
+    assert "  YELLOW · take a look before you approve\n  One decision: " in out
+
+
+def test_a_locked_rule_shown_to_be_retired_has_no_level(in_repo: Path) -> None:
+    """Nothing of it gets approved, so "read it before you approve" would be about the wrong thing."""
+    inv_id = propose(in_repo, code=GIT_SETUP_TEST)["id"]
+    assert runner.invoke(app, ["review"], input="n\na\n").output.count("YELLOW") == 2
+    out = runner.invoke(app, ["supersede", inv_id], input="n\n").output
+    assert "Lines that use subprocess" in out and "YELLOW" not in out
 
 
 # --- an answer applies only to what was shown (ADR-20261225-6c0e) -----------------------------------
@@ -1374,7 +1621,7 @@ def test_a_linked_decision_is_shown_whatever_its_line_endings_and_in_full(in_rep
     path.write_bytes(path.read_bytes().replace(b"\n", b"\r"))
     said = runner.invoke(app, ["review", "--full"], input="n\ns\n").output
     assert "can't be read" not in said and "(accepted with this rule)" in said
-    assert "  # Except for admins\n  They skip it." in said and "  # ADR-" not in said
+    assert "  │ # Except for admins\n  │ They skip it." in said and "# ADR-" not in said
 
 
 def test_every_decision_in_seamspec_says_what_was_shown() -> None:

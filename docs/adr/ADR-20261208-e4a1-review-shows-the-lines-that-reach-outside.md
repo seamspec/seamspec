@@ -21,6 +21,8 @@ The safeguard is there so the person sees what a test runs outside the project b
 
 ## Decision
 
+*Amended by ADR-20270101-7c32:* when the lines can't all be listed, the card says RED and why instead of printing the whole test.
+
 - **The card shows the lines that reach outside.** Under the checks, `Lines that use <names> (the whole test: the file above, or --full):` lists, with line numbers:
   - each import of such a module;
   - each direct call to it, over all its lines (a multi-line `subprocess.run(…)` or `fetch(…)` is shown whole);

@@ -130,6 +130,7 @@ def test_the_dialog_leads_with_the_summary_and_the_check_list(project: Path) -> 
         "│ Title:",
         "│ Rule:",
         "Test: 5 lines · 1 check",
+        "GREEN · nothing found",
         "What this test checks (read from the test file by SeamSpec):",
         "│ line 5: assert backoff_delay(100) <= 30",
         "Red-green: not run",
@@ -140,6 +141,29 @@ def test_the_dialog_leads_with_the_summary_and_the_check_list(project: Path) -> 
     positions = [message.index(part) for part in order]
     assert positions == sorted(positions), message
     assert "│ def test_cap():" in message  # the whole test, after the summary
+
+
+def test_an_agents_scope_and_test_output_cannot_look_like_the_level(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both stand after the real level, as SeamSpec's own lines do (Copilot, PR #146)."""
+    forged = "x\nGREEN · nothing found"
+    code = "import requests\n\n\ndef test_x():\n    assert requests.get('u')\n"
+    propose(project, code=code, scope_paths=["src/**" + forged])
+    lifecycle.log_dead_end(
+        Store(project),
+        load_config(project),
+        scope_paths=["src/**" + forged],
+        approach="tried this",
+        failure_symptom="it failed",
+    )
+    monkeypatch.setattr(chat_review.redgreen, "check", lambda *a: redgreen.RedGreen("yes", forged))
+    human = Human(pick("keep"), pick("redgreen"), pick("run"), pick("skip"))
+    review(human)
+    assert "Red-green: Fails" in human.shown[-1][0] and "│ Scope: src/**x GREEN" in human.shown[-1][0]
+    for message, _ in human.shown:
+        assert "GREEN · nothing found" in message or "Run this test" in message
+        assert not any(line.startswith("GREEN") for line in message.splitlines()), message
 
 
 def test_reject_needs_a_reason_and_can_record_a_dead_end(project: Path) -> None:
@@ -389,6 +413,7 @@ def test_replacement_is_approved_in_chat_before_the_old_rule_is_retired(project:
     order = ["The test that would stop running:", "Test: 5 lines · 1 check", "What this test checks",
              "│ line 5: assert backoff_delay(100) <= 30", "│ def test_cap():", "supersede: the rule stops"]  # fmt: skip
     assert [dialog.index(part) for part in order] == sorted(dialog.index(part) for part in order), dialog
+    assert "GREEN · " not in dialog  # nothing of the old test gets approved (ADR-20270101-7c32)
     assert out["reviewed"] == [
         f"{new}: approved (LOCKED)",
         f"{old}: superseded by {new} (The SLA allows 60 seconds now)",

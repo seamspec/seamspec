@@ -126,3 +126,4 @@ Same as SeamSpec's own ADRs (SPEC §10.3), so these can move into `.seamspec/adr
 | [ADR-20261230-a872](ADR-20261230-a872-a-run-without-its-report-is-not-a-pass.md) | A run without its report is not a pass, whatever its exit code | ACCEPTED |
 | [ADR-20261231-b544](ADR-20261231-b544-one-theme-per-release-after-0-1-5.md) | One theme per release after 0.1.5; 0.2.0 is more test tools | ACCEPTED |
 | [ADR-20261231-d99f](ADR-20261231-d99f-the-go-runner.md) | The Go runner, and what the first new language changed | ACCEPTED |
+| [ADR-20270101-7c32](ADR-20270101-7c32-the-review-card-says-how-much-attention-a-test-needs.md) | The review card says how much attention a test needs, and never prints the test on its own | ACCEPTED |

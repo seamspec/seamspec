@@ -142,16 +142,22 @@ def _test_text(store: Store, inv: Invariant) -> str:
     return f"Test ({inv.verification.harness_path}, runner {inv.verification.runner}):\n{_quote(code)}"
 
 
+def _scope(record: Invariant | DeadEnd) -> str:
+    return _quote(f"Scope: {review.flat(', '.join(record.scope.paths))}")
+
+
 def _checks_text(store: Store, inv: Invariant) -> list[str]:
     """What the test checks, read from the test file by SeamSpec. The check lines are the agent's
     code, so each carries the quote bar; the counts and warnings are SeamSpec's own words."""
     harness = store.root / inv.verification.harness_path
     if not harness.is_file():
         return []
-    view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.harness_path)
+    notes = formatting.warnings(inv, harness.read_bytes(), store.root)
+    view = testview.analyze(harness.read_text(encoding="utf-8"), inv.verification.harness_path, notes)
     how = "read from the test file by SeamSpec" if view.parsed else "lines that look like checks"
-    warnings = [*view.warnings, *formatting.warnings(inv, harness.read_bytes(), store.root)]
-    lines = [f"Test: {view.facts()}", *(f"Warning: {w}" for w in warnings)]
+    lines = [f"Test: {view.facts()}"]
+    if inv.status == InvStatus.PROPOSED:  # a locked one is only shown to be retired
+        lines += [view.headline, *(f"- {r.text}" for r in view.reasons)]
     if view.checks:
         lines += [f"What this test checks ({how}):", *(_quote(f"line {c.line}: {c.text}") for c in view.checks)]
     return lines
@@ -186,14 +192,14 @@ def _message(store: Store, cfg: Config, state: dict[str, Any]) -> str:
     if kind == "de":
         assert isinstance(record, DeadEnd)
         lines += ["", f"Recorded by: {record.source}, {record.created_at.date().isoformat()}",
-                  f"Scope: {', '.join(record.scope.paths)}", "Tried:", _quote(record.approach),
+                  _scope(record), "Tried:", _quote(record.approach),
                   "Why it failed:", _quote(record.failure_symptom), "",
                   "keep: the agent goes on avoiding this approach. wrong: retire it (give a reason)."]  # fmt: skip
     elif kind == "sup":
         assert isinstance(record, Invariant)
         req = requests.get(store, item_id)
         lines += ["", "The agent asks to retire this locked rule:", _quote(f"{record.title}: {record.assertion}"),
-                  f"Scope: {', '.join(record.scope.paths)}", "Reason given:",
+                  _scope(record), "Reason given:",
                   _quote(req.reason if req else "")]  # fmt: skip
         if req and req.replacement_id:
             rep = store.get(req.replacement_id)
@@ -222,7 +228,7 @@ def _message(store: Store, cfg: Config, state: dict[str, Any]) -> str:
                   *(part for old_id, title, note in review.replaces(store, record)
                     for part in (f"Replaces {old_id} ({note}):", _quote(title))),
                   *_checks_text(store, record), f"Red-green: {state.get('rg') or 'not run'}",
-                  f"Scope: {', '.join(record.scope.paths)}", f"Why ({record.origin.type}):",
+                  _scope(record), f"Why ({record.origin.type}):",
                   _quote(review.cut(record.origin.text, 600)), *_decision_text(store, record), "",
                   _test_text(store, record)]  # fmt: skip
         if verifier.check_fingerprints(store.root, cfg):
@@ -386,7 +392,7 @@ def _apply_proposal(store: Store, cfg: Config, state: dict[str, Any], inv_id: st
                 state["note"] = "The rule or its test changed while it ran, so there is no result. Here it is now."
                 state["rg"] = None
                 return None
-            state["rg"] = result.line() + (f" {result.hint()}" if result.hint() else "")
+            state["rg"] = review.flat(result.line()) + (f" {result.hint()}" if result.hint() else "")
         else:
             state["rg"] = "not run (you chose not to run it)"
         return None

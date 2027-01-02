@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -447,6 +447,8 @@ class Shown:
     harness_sha256: str | None  # None: the test file was missing
     request: requests.SupersedeRequest | None = None  # retiring a rule: the agent's request, if there was one
     decision_sha256: str | None = None  # approving a rule: the file of the decision accepted with it, if any
+    # The card's level (RED, YELLOW, GREEN) and its summary, to say again at the question. Not part of what changed.
+    attention: tuple[str, str] = field(default=("", ""), compare=False)
 
 
 def linked_decision(store: Store, inv: Invariant) -> Path | None:
@@ -520,8 +522,8 @@ def approve(
     shown: Shown | None = None,
     replaces: Shown | None = None,
 ) -> ApprovalResult:
-    """PROPOSED → LOCKED. The caller has shown the human the test's card and checks, and the whole
-    test where §15.1 says so (§12.4.3 rule 4), and passes it as `shown`: approval is refused if the record,
+    """PROPOSED → LOCKED. The caller has shown the human the test's card, its checks and how much
+    attention it needs (§12.4.3 rule 4), and passes it as `shown`: approval is refused if the record,
     the test file or the linked decision changed since. Every caller in SeamSpec passes it (a test checks this).
     `replaces`: the locked rule this one is swapped for, as shown with its request. If that changed, also while
     the test ran, this rule isn't locked, or two rules that contradict each other would be.
